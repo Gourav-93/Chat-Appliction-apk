@@ -59,6 +59,7 @@ import com.example.sandesh.ui.auth.SendOtpViewModel.AuthenticationState
 import com.example.sandesh.ui.auth.SendOtpViewModel.Recovery
 import com.example.sandesh.ui.auth.SendOtpViewModel.Validation
 import com.example.sandesh.ui.auth.VerificationHeading
+import com.example.sandesh.ui.chats.ChatListScreen
 import com.example.sandesh.ui.theme.SandeshTheme
 
 class MainActivity : ComponentActivity() {
@@ -131,7 +132,7 @@ class MainActivity : ComponentActivity() {
         val appInfo = packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
         val origin = appInfo.metaData?.getString("com.example.sandesh.SEND_OTP_ORIGIN") ?: return null
         val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-            origin == "http://localhost:5261"
+                origin == "http://localhost:5261"
         val factory = viewModelFactory {
             initializer {
                 SendOtpViewModel(
@@ -167,31 +168,28 @@ private fun AuthenticationContent(
         AuthenticationState.Saving -> SessionProgress(padding, R.string.login_session_saving)
         AuthenticationState.Invalidating -> SessionProgress(padding, R.string.login_session_invalidating)
         AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress)
-        is AuthenticationState.Authenticated -> LoginScreenLayout(padding) {
-            var showLogoutConfirmation by remember(state.session) { mutableStateOf(false) }
-            VerificationHeading(
-                title = stringResource(R.string.login_signed_in_title),
-                subtitle = state.session.userName.ifBlank { state.session.mobileNumber.orEmpty() }
-            )
+        is AuthenticationState.Authenticated -> {
+            var showLogoutConfirmation by remember(state.session) {
+                mutableStateOf(false)
+            }
+
             val status = when (state.validation) {
                 Validation.Pending -> R.string.login_session_validation_pending
                 Validation.Unavailable -> R.string.login_session_validation_unavailable
                 Validation.Confirmed -> null
             }
-            if (status != null) {
-                Text(
-                    text = stringResource(status),
-                    color = SecondaryText,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                )
-            }
-            Button(
-                onClick = { showLogoutConfirmation = true },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
-            ) {
-                Text(stringResource(R.string.login_logout_action))
-            }
+            val sessionNotice = if (status != null) stringResource(status) else null
+
+            ChatListScreen(
+                contentPadding = padding,
+                session = state.session,
+                onLogout = { showLogoutConfirmation = true },
+                onUnauthorized = {
+                    sendOtp.onConversationUnauthorized(state.session)
+                },
+                sessionNotice = sessionNotice
+            )
+
             if (showLogoutConfirmation) {
                 LogoutConfirmationDialog(
                     onCancel = { showLogoutConfirmation = false },

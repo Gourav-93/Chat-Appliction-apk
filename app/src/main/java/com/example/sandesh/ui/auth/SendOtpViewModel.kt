@@ -574,6 +574,18 @@ internal class SendOtpViewModel(
         return generation
     }
 
+    fun onConversationUnauthorized(
+        expectedSession: SessionRecord
+    ) {
+        val current = authenticationState
+                as? AuthenticationState.Authenticated
+            ?: return
+
+        if (current.session !== expectedSession) return
+
+        invalidateSession()
+    }
+
     fun confirmLogout(expectedSession: SessionRecord) {
         val current = authenticationState as? AuthenticationState.Authenticated ?: return
         if (current.session !== expectedSession) return
