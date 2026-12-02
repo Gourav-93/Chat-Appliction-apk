@@ -1,3 +1,4 @@
+// Configures the Android app module, build variants, and dependencies.
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -33,6 +34,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // Expose BuildConfig.DEBUG for the network diagnostics.
+        buildConfig = true
     }
 }
 
