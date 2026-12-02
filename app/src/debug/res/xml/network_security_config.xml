@@ -1,0 +1,7 @@
+<!-- Allows debug builds to use HTTP over the localhost USB tunnel. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

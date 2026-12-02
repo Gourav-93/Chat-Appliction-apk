@@ -1,0 +1,10 @@
+<!-- Configures network access and the local Send OTP endpoint for debug builds. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application android:networkSecurityConfig="@xml/network_security_config">
+        <meta-data
+            android:name="com.example.sandesh.SEND_OTP_ORIGIN"
+            android:value="http://localhost:5261" />
+    </application>
+</manifest>

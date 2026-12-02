@@ -1,0 +1,286 @@
+/*
+ * MainActivity routes Sandesh authentication and forwards foreground and clock events.
+ */
+package com.example.sandesh
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.sandesh.data.auth.SecureSessionStore
+import com.example.sandesh.ui.auth.CardBackground
+import com.example.sandesh.ui.auth.DevelopmentOtpDialog
+import com.example.sandesh.ui.auth.LoginScreenLayout
+import com.example.sandesh.ui.auth.MobileNumberScreen
+import com.example.sandesh.ui.auth.OtpVerificationScreen
+import com.example.sandesh.ui.auth.RoyalBlue
+import com.example.sandesh.ui.auth.SecondaryText
+import com.example.sandesh.ui.auth.SendOtpClient
+import com.example.sandesh.ui.auth.SendOtpViewModel
+import com.example.sandesh.ui.auth.SendOtpViewModel.AuthenticationState
+import com.example.sandesh.ui.auth.SendOtpViewModel.Recovery
+import com.example.sandesh.ui.auth.SendOtpViewModel.Validation
+import com.example.sandesh.ui.auth.VerificationHeading
+import com.example.sandesh.ui.theme.SandeshTheme
+
+class MainActivity : ComponentActivity() {
+    private val sendOtp by lazy { localSendOtpViewModel() }
+    private val clockChanges = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            sendOtp?.checkSessionExpiration()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
+        val otpFlow = sendOtp
+        setContent {
+            SandeshTheme {
+                val snackbar = remember { SnackbarHostState() }
+                val state = otpFlow?.authenticationState
+                val signedOut = state as? AuthenticationState.Unauthenticated
+                val notice = signedOut?.noticeRes?.let {
+                    val message = stringResource(it)
+                    if (signedOut?.cleanupIncomplete == true) {
+                        "$message ${stringResource(R.string.login_session_cleanup_incomplete)}"
+                    } else {
+                        message
+                    }
+                }
+                LaunchedEffect(notice) {
+                    if (notice != null) snackbar.showSnackbar(notice)
+                }
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = Color.Transparent,
+                    snackbarHost = { SnackbarHost(snackbar) }
+                ) { innerPadding ->
+                    if (otpFlow != null && state != null) {
+                        AuthenticationContent(innerPadding, otpFlow, state)
+                    } else {
+                        MobileNumberScreen(contentPadding = innerPadding)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (sendOtp != null) {
+            ContextCompat.registerReceiver(
+                this, clockChanges, IntentFilter(Intent.ACTION_TIME_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        sendOtp?.onForeground()
+    }
+
+    override fun onStop() {
+        if (sendOtp != null) unregisterReceiver(clockChanges)
+        super.onStop()
+    }
+
+    private fun localSendOtpViewModel(): SendOtpViewModel? {
+        @Suppress("DEPRECATION")
+        val appInfo = packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
+        val origin = appInfo.metaData?.getString("com.example.sandesh.SEND_OTP_ORIGIN") ?: return null
+        val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+            origin == "http://localhost:5261"
+        val factory = viewModelFactory {
+            initializer {
+                SendOtpViewModel(
+                    SendOtpClient(origin, allowDevelopmentOtp),
+                    SecureSessionStore(applicationContext),
+                    origin
+                )
+            }
+        }
+        return ViewModelProvider(this, factory)[SendOtpViewModel::class.java]
+    }
+}
+
+@Composable
+private fun AuthenticationContent(
+    padding: PaddingValues,
+    sendOtp: SendOtpViewModel,
+    state: AuthenticationState
+) {
+    when (state) {
+        is AuthenticationState.Unauthenticated, AuthenticationState.Authenticating -> {
+            val number = sendOtp.verificationNumber
+            if (number == null) {
+                MobileNumberScreen(contentPadding = padding, sendOtp = sendOtp)
+            } else {
+                OtpVerificationScreen(contentPadding = padding, mobileNumber = number, sendOtp = sendOtp)
+                sendOtp.developmentOtp?.let { otp ->
+                    DevelopmentOtpDialog(otp = otp, onDismiss = sendOtp::dismissDevelopmentOtp)
+                }
+            }
+        }
+        AuthenticationState.Restoring -> SessionProgress(padding, R.string.login_session_restoring)
+        AuthenticationState.Saving -> SessionProgress(padding, R.string.login_session_saving)
+        AuthenticationState.Invalidating -> SessionProgress(padding, R.string.login_session_invalidating)
+        AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress)
+        is AuthenticationState.Authenticated -> LoginScreenLayout(padding) {
+            var showLogoutConfirmation by remember(state.session) { mutableStateOf(false) }
+            VerificationHeading(
+                title = stringResource(R.string.login_signed_in_title),
+                subtitle = state.session.userName.ifBlank { state.session.mobileNumber.orEmpty() }
+            )
+            val status = when (state.validation) {
+                Validation.Pending -> R.string.login_session_validation_pending
+                Validation.Unavailable -> R.string.login_session_validation_unavailable
+                Validation.Confirmed -> null
+            }
+            if (status != null) {
+                Text(
+                    text = stringResource(status),
+                    color = SecondaryText,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                )
+            }
+            Button(
+                onClick = { showLogoutConfirmation = true },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+            ) {
+                Text(stringResource(R.string.login_logout_action))
+            }
+            if (showLogoutConfirmation) {
+                LogoutConfirmationDialog(
+                    onCancel = { showLogoutConfirmation = false },
+                    onConfirm = {
+                        showLogoutConfirmation = false
+                        sendOtp.confirmLogout(state.session)
+                    }
+                )
+            }
+        }
+        is AuthenticationState.StorageRecovery -> StorageRecoveryScreen(padding, sendOtp, state.reason)
+    }
+}
+
+@Composable
+private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = CardBackground,
+        titleContentColor = Color.White,
+        textContentColor = SecondaryText,
+        title = { Text(stringResource(R.string.login_logout_title)) },
+        text = { Text(stringResource(R.string.login_logout_message)) },
+        dismissButton = {
+            TextButton(
+                onClick = onCancel,
+                modifier = Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = SecondaryText)
+            ) {
+                Text(stringResource(R.string.login_logout_cancel))
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                modifier = Modifier.heightIn(min = 48.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+            ) {
+                Text(stringResource(R.string.login_logout_action))
+            }
+        }
+    )
+}
+
+@Composable
+private fun SessionProgress(padding: PaddingValues, title: Int) {
+    LoginScreenLayout(padding) {
+        Text(
+            text = stringResource(title),
+            color = Color.White,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+        )
+        CircularProgressIndicator(color = RoyalBlue)
+    }
+}
+
+@Composable
+private fun StorageRecoveryScreen(padding: PaddingValues, sendOtp: SendOtpViewModel, reason: Recovery) {
+    val message = when (reason) {
+        Recovery.Read -> R.string.login_session_read_error
+        Recovery.Unusable -> R.string.login_session_unusable
+        Recovery.Save -> R.string.login_session_save_error
+        Recovery.Invalidate -> R.string.login_session_invalidation_error
+    }
+    val retry = when (reason) {
+        Recovery.Read, Recovery.Unusable -> R.string.login_session_retry_read
+        Recovery.Save -> R.string.login_session_retry_save
+        Recovery.Invalidate -> R.string.login_session_retry_clear
+    }
+    LoginScreenLayout(padding) {
+        VerificationHeading(
+            title = stringResource(R.string.login_session_recovery_title),
+            subtitle = stringResource(message)
+        )
+        Button(
+            onClick = sendOtp::retryStorage,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+        ) {
+            Text(stringResource(retry))
+        }
+        if (reason != Recovery.Invalidate) {
+            TextButton(
+                onClick = sendOtp::discardStoredSession,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = SecondaryText)
+            ) {
+                Text(stringResource(R.string.login_session_discard))
+            }
+        }
+    }
+}
