@@ -13,6 +13,7 @@ import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.PaddingValues
@@ -31,8 +32,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -60,6 +63,9 @@ import com.example.sandesh.ui.auth.SendOtpViewModel.Recovery
 import com.example.sandesh.ui.auth.SendOtpViewModel.Validation
 import com.example.sandesh.ui.auth.VerificationHeading
 import com.example.sandesh.ui.chats.ChatListScreen
+import com.example.sandesh.ui.chats.NewChatScreen
+import com.example.sandesh.ui.chats.NewChatUiState
+import com.example.sandesh.ui.chats.NewChatViewModel
 import com.example.sandesh.ui.theme.SandeshTheme
 
 class MainActivity : ComponentActivity() {
@@ -77,6 +83,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
         )
         val otpFlow = sendOtp
+        val newChatFlow = ViewModelProvider(this)[NewChatViewModel::class.java]
         setContent {
             SandeshTheme {
                 val snackbar = remember { SnackbarHostState() }
@@ -99,7 +106,7 @@ class MainActivity : ComponentActivity() {
                     snackbarHost = { SnackbarHost(snackbar) }
                 ) { innerPadding ->
                     if (otpFlow != null && state != null) {
-                        AuthenticationContent(innerPadding, otpFlow, state)
+                        AuthenticationContent(innerPadding, otpFlow, newChatFlow, state)
                     } else {
                         MobileNumberScreen(contentPadding = innerPadding)
                     }
@@ -150,8 +157,13 @@ class MainActivity : ComponentActivity() {
 private fun AuthenticationContent(
     padding: PaddingValues,
     sendOtp: SendOtpViewModel,
+    newChat: NewChatViewModel,
     state: AuthenticationState
 ) {
+    LaunchedEffect(state) {
+        if (state !is AuthenticationState.Authenticated) newChat.clearSession()
+    }
+
     when (state) {
         is AuthenticationState.Unauthenticated, AuthenticationState.Authenticating -> {
             val number = sendOtp.verificationNumber
@@ -172,6 +184,44 @@ private fun AuthenticationContent(
             var showLogoutConfirmation by remember(state.session) {
                 mutableStateOf(false)
             }
+            var showNewChat by rememberSaveable(state.session.userId) {
+                mutableStateOf(false)
+            }
+            var dashboardRefresh by rememberSaveable(state.session.userId) {
+                mutableIntStateOf(0)
+            }
+            var highlightedConversationId by rememberSaveable(state.session.userId) {
+                mutableStateOf<Int?>(null)
+            }
+            val newChatState = newChat.state
+
+            LaunchedEffect(
+                state.session.userId,
+                state.session.token,
+                newChatState,
+            ) {
+                newChat.bind(state.session)
+                when (val currentNewChatState = newChat.state) {
+                    is NewChatUiState.ConversationCreated -> {
+                        highlightedConversationId =
+                            currentNewChatState.conversationId
+                        newChat.consumeConversationCreated()
+                        showNewChat = false
+                        dashboardRefresh++
+                    }
+                    NewChatUiState.Unauthorized -> {
+                        sendOtp.onConversationUnauthorized(state.session)
+                    }
+                    else -> Unit
+                }
+            }
+
+            val closeNewChat = {
+                if (newChatState !is NewChatUiState.CreatingConversation) {
+                    newChat.onScreenClosed()
+                    showNewChat = false
+                }
+            }
 
             val status = when (state.validation) {
                 Validation.Pending -> R.string.login_session_validation_pending
@@ -180,17 +230,32 @@ private fun AuthenticationContent(
             }
             val sessionNotice = if (status != null) stringResource(status) else null
 
-            ChatListScreen(
-                contentPadding = padding,
-                session = state.session,
-                onLogout = { showLogoutConfirmation = true },
-                onUnauthorized = {
-                    sendOtp.onConversationUnauthorized(state.session)
-                },
-                sessionNotice = sessionNotice
-            )
+            if (showNewChat) {
+                BackHandler { closeNewChat() }
+                NewChatScreen(
+                    contentPadding = padding,
+                    session = state.session,
+                    viewModel = newChat,
+                    onBack = closeNewChat,
+                )
+            } else {
+                ChatListScreen(
+                    contentPadding = padding,
+                    session = state.session,
+                    onLogout = { showLogoutConfirmation = true },
+                    onUnauthorized = {
+                        sendOtp.onConversationUnauthorized(state.session)
+                    },
+                    onNewChat = {
+                        if (!showNewChat) showNewChat = true
+                    },
+                    refreshKey = dashboardRefresh,
+                    highlightedConversationId = highlightedConversationId,
+                    sessionNotice = sessionNotice
+                )
+            }
 
-            if (showLogoutConfirmation) {
+            if (showLogoutConfirmation && !showNewChat) {
                 LogoutConfirmationDialog(
                     onCancel = { showLogoutConfirmation = false },
                     onConfirm = {

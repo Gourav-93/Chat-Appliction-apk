@@ -1,5 +1,6 @@
 package com.example.sandesh.ui.chats
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -8,8 +9,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.conversations.ConversationClient
 import com.example.sandesh.data.conversations.ConversationResult
@@ -21,6 +28,9 @@ internal fun ChatListScreen(
     session: SessionRecord,
     onLogout: () -> Unit,
     onUnauthorized: () -> Unit,
+    onNewChat: () -> Unit,
+    refreshKey: Int = 0,
+    highlightedConversationId: Int? = null,
     sessionNotice: String? = null
 ) {
 
@@ -46,7 +56,8 @@ internal fun ChatListScreen(
     LaunchedEffect(
         session,
         pageNumber,
-        refreshCount
+        refreshCount,
+        refreshKey
     ) {
 
         result = null
@@ -72,10 +83,12 @@ internal fun ChatListScreen(
             .fillMaxSize()
             .padding(contentPadding)
     ) {
-
-        Column(
-            modifier = Modifier.fillMaxSize()
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 88.dp)
+            ) {
 
             // Dashboard Header
 
@@ -230,6 +243,25 @@ internal fun ChatListScreen(
                     val conversations =
                         currentResult.conversations
 
+                    if (
+                        highlightedConversationId != null &&
+                        conversations.none {
+                            it.conversationId == highlightedConversationId
+                        }
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.new_chat_created_not_visible,
+                            ),
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = 8.dp,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
                     if (conversations.isEmpty()) {
 
                         Box(
@@ -268,7 +300,9 @@ internal fun ChatListScreen(
                             ) { conversation ->
 
                                 ConversationRow(
-                                    conversation = conversation
+                                    conversation = conversation,
+                                    highlighted = conversation.conversationId ==
+                                            highlightedConversationId,
                                 )
 
                                 HorizontalDivider(
@@ -329,13 +363,28 @@ internal fun ChatListScreen(
                     }
                 }
             }
+            }
+
+            FloatingActionButton(
+                onClick = onNewChat,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+                    .semantics {
+                        contentDescription = "New chat"
+                        role = Role.Button
+                    }
+            ) {
+                Text("+", style = MaterialTheme.typography.headlineSmall)
+            }
         }
     }
 }
 
 @Composable
 private fun ConversationRow(
-    conversation: ConversationSummary
+    conversation: ConversationSummary,
+    highlighted: Boolean,
 ) {
 
     val contactName =
@@ -348,6 +397,13 @@ private fun ConversationRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(
+                if (highlighted) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+            )
             .padding(
                 horizontal = 16.dp,
                 vertical = 12.dp
