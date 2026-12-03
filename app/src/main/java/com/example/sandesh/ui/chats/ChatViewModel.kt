@@ -1,5 +1,9 @@
 package com.example.sandesh.ui.chats
 
+import com.example.sandesh.model.Attachment
+import com.example.sandesh.model.SharedLocation
+
+
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -8,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.MessageSendResult
 import com.example.sandesh.data.auth.ContentRevision
 import java.util.UUID
@@ -15,6 +20,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
+import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -52,7 +58,15 @@ internal fun interface MessageHistoryGateway {
 }
 
 internal fun interface MessageSendGateway {
-    suspend fun send(session: SessionRecord, conversationId: Int, text: String, clientMessageId: UUID): MessageSendResult
+    suspend fun send(
+        session: SessionRecord, conversationId: Int, text: String,
+        clientMessageId: UUID, replyToMessageId: Int?,
+    ): MessageSendResult
+}
+
+internal fun interface MediaSendGateway {
+    suspend fun send(session: SessionRecord, conversationId: Int, text: String, clientMessageId: UUID,
+        replyToMessageId: Int?, attachmentIds: List<String>, location: SharedLocation?): MessageSendResult
 }
 
 internal data class ComposerState(
@@ -61,12 +75,18 @@ internal data class ComposerState(
     val uncertain: Boolean = false,
     val error: String? = null,
     val operationId: UUID? = null,
+    val replyToMessageId: Int? = null,
+    val replyPreview: ReplyPreview? = null,
+    val editingMessageId: Int? = null,
+    val attachments: List<Attachment> = emptyList(),
+    val location: SharedLocation? = null,
 ) {
     override fun toString(): String = "ComposerState(sending=$sending, uncertain=$uncertain)"
 }
 
 internal class ChatViewModel(
     private val scopeOverride: CoroutineScope? = null,
+    private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
     var selection by mutableStateOf<ChatSelection?>(null)
         private set
@@ -88,8 +108,16 @@ internal class ChatViewModel(
     private var lastRevision: ContentRevision? = null
     private var sendGeneration = 0L
     private var sendJob: Job? = null
+    private var mutationJob: Job? = null
+    private var mutationGeneration = 0L
+    private var editDraftBackup: ComposerState? = null
+    private val locallyDeletedForMe = mutableSetOf<Int>()
+    private val locallyDeletedForEveryone = mutableSetOf<Int>()
+    private val locallyEdited = mutableMapOf<Int, ChatMessage>()
     private val drafts = mutableMapOf<Int, ComposerState>()
     var composer by mutableStateOf(ComposerState())
+        private set
+    var actions by mutableStateOf(MessageActionState())
         private set
 
     private fun updateComposer(value: ComposerState) {
@@ -102,7 +130,25 @@ internal class ChatViewModel(
 
     fun updateDraft(text: String) {
         if (selection == null || history.restricted || composer.sending || composer.uncertain) return
-        if (text.length <= 5000) updateComposer(ComposerState(text = text))
+        if (text.length <= 5000) updateComposer(composer.copy(text = text, error = null, operationId = null))
+    }
+
+    fun addAttachment(expectedSession: SessionRecord, conversationId: Int, item: Attachment) {
+        if (boundSession !== expectedSession || selection?.conversationId != conversationId ||
+            history.restricted || composer.sending || composer.uncertain || composer.editingMessageId != null ||
+            composer.location != null || composer.attachments.any { it.id == item.id }) return
+        updateComposer(composer.copy(attachments = composer.attachments + item, operationId = null, error = null))
+    }
+
+    fun removeAttachment(id: String) {
+        if (!composer.sending && !composer.uncertain) updateComposer(composer.copy(
+            attachments = composer.attachments.filterNot { it.id == id }, operationId = null, error = null))
+    }
+
+    fun setLocation(location: SharedLocation?) {
+        if (selection == null || history.restricted || composer.sending || composer.uncertain ||
+            composer.editingMessageId != null || composer.attachments.isNotEmpty() || location?.isValid() == false) return
+        updateComposer(composer.copy(location = location, operationId = null, error = null))
     }
 
     // Discard is explicit: the UI warns that an uncertain message may already exist on the server.
@@ -110,21 +156,92 @@ internal class ChatViewModel(
         if (!composer.sending) updateComposer(ComposerState())
     }
 
-    fun sendMessage(sendGateway: MessageSendGateway) {
+    fun selectMessage(message: ChatMessage) {
+        if (!composer.sending && !composer.uncertain && composer.editingMessageId == null &&
+            history.messages.any { it.id == message.id }
+        ) actions = MessageActionState(selected = message)
+    }
+
+    fun dismissMessageActions() { if (!actions.busy) actions = MessageActionState() }
+
+    fun beginReply(message: ChatMessage) {
+        val session = boundSession ?: return
+        if (composer.sending || composer.uncertain) return
+        if (!message.canReply(previousConnectionState == SessionSignalRConnectionState.Connected)) return
+        editDraftBackup = null
+        updateComposer(composer.copy(
+            replyToMessageId = message.id,
+            replyPreview = message.replyPreviewForComposer(session.userId),
+            editingMessageId = null,
+            operationId = null,
+            error = null,
+            uncertain = false,
+        ))
+        actions = MessageActionState()
+    }
+
+    fun cancelReply() {
+        if (!composer.sending && !composer.uncertain) updateComposer(composer.copy(replyToMessageId = null, replyPreview = null, operationId = null))
+    }
+
+    fun beginEdit(message: ChatMessage) {
+        val session = boundSession ?: return
+        if (composer.sending || composer.uncertain) return
+        if (!message.canEdit(session.userId, previousConnectionState == SessionSignalRConnectionState.Connected, nowMillis())) return
+        editDraftBackup = composer.takeIf { it.editingMessageId == null }
+        updateComposer(ComposerState(text = message.text, editingMessageId = message.id))
+        actions = MessageActionState()
+    }
+
+    fun cancelEdit() {
+        if (composer.sending || composer.editingMessageId == null) return
+        updateComposer(editDraftBackup ?: ComposerState())
+        editDraftBackup = null
+    }
+
+    fun showMessageInfo(message: ChatMessage) {
+        val session = boundSession ?: return
+        if (message.canShowInfo(session.userId)) actions = MessageActionState(infoMessageId = message.id)
+    }
+
+    fun requestDelete(message: ChatMessage, forEveryone: Boolean) {
+        val session = boundSession ?: return
+        val connected = previousConnectionState == SessionSignalRConnectionState.Connected
+        val allowed = if (forEveryone) message.canDeleteForEveryone(session.userId, connected, nowMillis())
+            else message.canDeleteForMe(connected)
+        if (allowed) actions = MessageActionState(deleteConfirmation = DeleteConfirmation(message, forEveryone))
+    }
+
+    fun cancelDelete() { if (!actions.busy) actions = MessageActionState() }
+
+    fun submitComposer(sendGateway: MessageSendGateway, mutationGateway: MessageMutationGateway, mediaGateway: MediaSendGateway? = null) {
+        if (composer.editingMessageId != null) saveEdit(mutationGateway) else sendMessage(sendGateway, mediaGateway)
+    }
+
+    fun sendMessage(sendGateway: MessageSendGateway, mediaGateway: MediaSendGateway? = null) {
         val selected = selection ?: return
         val session = boundSession ?: return
         if (composer.sending || history.restricted || history.loadedPage == 0 || selected.isLocked ||
             previousConnectionState != SessionSignalRConnectionState.Connected) return
         val text = composer.text.trim()
-        if (text.isEmpty() || text.length > 5000) return
+        val attachments = composer.attachments
+        val location = composer.location
+        val media = attachments.isNotEmpty() || location != null
+        if ((text.isEmpty() && !media) || text.length > 5000 || (media && mediaGateway == null)) return
         val operationId = composer.operationId ?: UUID.randomUUID()
+        val replyId = composer.replyToMessageId
+        val replyPreview = composer.replyPreview
         val generation = ++sendGeneration
         val wasUncertain = composer.uncertain
-        updateComposer(ComposerState(text, sending = true, uncertain = wasUncertain, operationId = operationId))
+        updateComposer(ComposerState(
+            text = text, sending = true, uncertain = wasUncertain, operationId = operationId,
+            replyToMessageId = replyId, replyPreview = replyPreview, attachments = attachments, location = location,
+        ))
         // LAZY avoids assigning an already-completed job over a newer job in synchronous test gateways.
         val job = requestScope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                sendGateway.send(session, selected.conversationId, text, operationId)
+                if (media) mediaGateway!!.send(session, selected.conversationId, text, operationId, replyId, attachments.map { it.id }, location)
+                else sendGateway.send(session, selected.conversationId, text, operationId, replyId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -156,6 +273,99 @@ internal class ChatViewModel(
         job.start()
     }
 
+    private fun saveEdit(gateway: MessageMutationGateway) {
+        val selected = selection ?: return
+        val session = boundSession ?: return
+        val messageId = composer.editingMessageId ?: return
+        val text = composer.text.trim()
+        if (text.length !in 1..5000 || mutationJob?.isActive == true ||
+            previousConnectionState != SessionSignalRConnectionState.Connected) return
+        val generation = ++mutationGeneration
+        updateComposer(composer.copy(sending = true, error = null))
+        val job = requestScope.launch(start = CoroutineStart.LAZY) {
+            val result = try { gateway.edit(session, messageId, text) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { MessageMutationResult.Unconfirmed("Edit not confirmed. Refresh before retrying.") }
+            if (generation != mutationGeneration || boundSession !== session || selection != selected) return@launch
+            mutationJob = null
+            when (result) {
+                is MessageMutationResult.Edited -> {
+                    applyEdited(result.message)
+                    updateComposer(editDraftBackup ?: ComposerState())
+                    editDraftBackup = null
+                    refreshHistory()
+                }
+                MessageMutationResult.Restricted -> closeConversation()
+                MessageMutationResult.Disconnected -> updateComposer(composer.copy(sending = false, error = "Not connected. Reconnect and retry."))
+                is MessageMutationResult.Rejected -> updateComposer(composer.copy(sending = false, error = result.message))
+                is MessageMutationResult.Unconfirmed -> updateComposer(composer.copy(sending = false, error = result.message))
+                MessageMutationResult.Deleted -> updateComposer(composer.copy(sending = false))
+            }
+        }
+        mutationJob = job
+        job.start()
+    }
+
+    fun confirmDelete(gateway: MessageMutationGateway) {
+        val confirmation = actions.deleteConfirmation ?: return
+        val selected = selection ?: return
+        val session = boundSession ?: return
+        if (actions.busy || mutationJob?.isActive == true) return
+        val generation = ++mutationGeneration
+        actions = actions.copy(busy = true, error = null)
+        val job = requestScope.launch(start = CoroutineStart.LAZY) {
+            val result = try { gateway.delete(session, selected.conversationId, confirmation.message.id, confirmation.forEveryone) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { MessageMutationResult.Unconfirmed("Deletion not confirmed. Refresh before retrying.") }
+            if (generation != mutationGeneration || boundSession !== session || selection != selected) return@launch
+            mutationJob = null
+            when (result) {
+                MessageMutationResult.Deleted -> {
+                    applyDeleted(confirmation.message.id, confirmation.forEveryone)
+                    actions = MessageActionState()
+                    refreshHistory()
+                }
+                MessageMutationResult.Restricted -> closeConversation()
+                MessageMutationResult.Disconnected -> actions = actions.copy(busy = false, error = "Not connected. Reconnect and retry.")
+                is MessageMutationResult.Rejected -> actions = actions.copy(busy = false, error = result.message)
+                is MessageMutationResult.Unconfirmed -> actions = actions.copy(busy = false, error = result.message)
+                is MessageMutationResult.Edited -> actions = actions.copy(busy = false)
+            }
+        }
+        mutationJob = job
+        job.start()
+    }
+
+    private fun applyEdited(edited: ChatMessage) {
+        if (selection?.conversationId != edited.conversationId || edited.id in locallyDeletedForEveryone) return
+        locallyEdited[edited.id] = edited
+        history = history.copy(messages = history.messages.map { message ->
+            when {
+                message.id == edited.id && !message.isDeletedForEveryone -> edited
+                message.replyToMessageId == edited.id -> message.copy(replyPreview = edited.replyPreviewForComposer(boundSession?.userId.orEmpty()))
+                else -> message
+            }
+        })
+    }
+
+    private fun applyDeleted(messageId: Int, forEveryone: Boolean) {
+        locallyEdited.remove(messageId)
+        if (forEveryone) locallyDeletedForEveryone += messageId else locallyDeletedForMe += messageId
+        history = history.copy(messages = history.messages.mapNotNull { message ->
+            when {
+                message.id == messageId && !forEveryone -> null
+                message.id == messageId -> message.copy(
+                    text = "", type = 0, isDeletedForEveryone = true, editedAt = null,
+                    replyToMessageId = null, replyPreview = null, attachments = emptyList(), location = null,
+                )
+                message.replyToMessageId == messageId -> message.copy(replyPreview = ReplyPreview(
+                    text = if (forEveryone) "This message was deleted" else "Message unavailable"
+                ))
+                else -> message
+            }
+        })
+    }
+
     private fun stopSend() {
         if (composer.sending) updateComposer(composer.copy(
             sending = false, uncertain = true, error = "Send not confirmed. Retry uses the same message ID."
@@ -163,6 +373,14 @@ internal class ChatViewModel(
         sendGeneration++
         sendJob?.cancel()
         sendJob = null
+    }
+
+    private fun stopMutation() {
+        mutationGeneration++
+        mutationJob?.cancel()
+        mutationJob = null
+        editDraftBackup = null
+        actions = MessageActionState()
     }
 
     fun observeContentRevision(session: SessionRecord, revision: ContentRevision) {
@@ -215,6 +433,7 @@ internal class ChatViewModel(
 
         bindSession(session)
         stopSend()
+        stopMutation()
         requestJob?.cancel()
         requestJob = null
         refreshWhenIdle = false
@@ -236,6 +455,10 @@ internal class ChatViewModel(
 
     fun closeConversation() {
         stopSend()
+        stopMutation()
+        locallyDeletedForMe.clear()
+        locallyDeletedForEveryone.clear()
+        locallyEdited.clear()
         composer = ComposerState()
         requestJob?.cancel()
         requestJob = null
@@ -311,8 +534,29 @@ internal class ChatViewModel(
                         val existing = if (pageNumber > 1 && retainMessages) history.messages else emptyList()
                         val unique = LinkedHashMap<Int, ChatMessage>()
                         existing.forEach { unique[it.id] = it }
-                        result.messages.forEach { unique[it.id] = it }
-                        val ordered = unique.values.sortedWith(
+                        result.messages.forEach { incoming ->
+                            if (incoming.id !in locallyDeletedForMe) {
+                                val protected = when {
+                                    incoming.id in locallyDeletedForEveryone -> incoming.copy(
+                                        text = "", type = 0, isDeletedForEveryone = true, editedAt = null,
+                                        replyToMessageId = null, replyPreview = null, attachments = emptyList(), location = null,
+                                    )
+                                    locallyEdited[incoming.id] != null && !incoming.isDeletedForEveryone -> locallyEdited.getValue(incoming.id)
+                                    else -> incoming
+                                }
+                                unique[incoming.id] = protected
+                            }
+                        }
+                        locallyDeletedForMe.forEach(unique::remove)
+                        val ordered = unique.values.map { message ->
+                            when {
+                                message.replyToMessageId in locallyDeletedForMe -> message.copy(replyPreview = ReplyPreview(text = "Message unavailable"))
+                                message.replyToMessageId in locallyDeletedForEveryone -> message.copy(replyPreview = ReplyPreview(text = "This message was deleted"))
+                                else -> locallyEdited[message.replyToMessageId]?.let { edited ->
+                                    message.copy(replyPreview = edited.replyPreviewForComposer(session.userId))
+                                } ?: message
+                            }
+                        }.sortedWith(
                             compareBy<ChatMessage> { it.sentAt }.thenBy { it.id }
                         )
                         ChatHistoryState(

@@ -26,6 +26,11 @@ internal class PrivateDeliveryPayload {
     var acknowledgement: String? = null
 }
 
+internal class MessageDeletionPayload {
+    var messageId: Int = 0
+    var conversationId: Int = 0
+}
+
 internal data class MessageReceipt(
     val messageId: Int, val conversationId: Int, val senderId: String,
     val receiverId: String, val deliveredAt: String?, val readAt: String?,
@@ -69,6 +74,9 @@ internal data class ChatActivitySnapshot(
 
 internal sealed interface ChatActivityEvent {
     data class Incoming(val messages: List<SignalRMessagePayload>) : ChatActivityEvent
+    data class Edited(val message: SignalRMessagePayload) : ChatActivityEvent
+    data class DeletedForMe(val messageId: Int, val conversationId: Int) : ChatActivityEvent
+    data class DeletedForEveryone(val messageId: Int, val conversationId: Int) : ChatActivityEvent
     data class PrivateDelivery(val token: String) : ChatActivityEvent
     data class Receipt(val receipt: MessageReceipt) : ChatActivityEvent
     data class Typing(val notice: TypingNotice) : ChatActivityEvent
