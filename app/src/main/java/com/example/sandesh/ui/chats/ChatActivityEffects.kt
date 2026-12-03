@@ -1,0 +1,102 @@
+package com.example.sandesh.ui.chats
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.model.ChatActivitySnapshot
+import com.example.sandesh.model.UserPresencePayload
+import com.example.sandesh.model.needsReadBy
+import com.example.sandesh.ui.auth.SendOtpViewModel
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.withContext
+
+internal data class ParticipantActivity(val presence: UserPresencePayload? = null, val typing: Boolean = false)
+
+/** Effects exist only while the selected native chat is on screen. */
+@Composable
+internal fun observeParticipantActivity(
+    sendOtp: SendOtpViewModel, session: SessionRecord, chat: ChatViewModel,
+    selection: ChatSelection, snapshot: ChatActivitySnapshot,
+    connected: Boolean, foreground: Boolean,
+): ParticipantActivity {
+    val enabled = connected && foreground && !selection.isLocked && !chat.history.restricted
+    var presence by remember(session, selection, snapshot.presenceRevision, enabled) {
+        mutableStateOf<UserPresencePayload?>(null)
+    }
+    LaunchedEffect(session, selection, snapshot.presenceRevision, enabled) {
+        if (enabled) {
+            while (true) {
+                presence = sendOtp.getParticipantPresence(session, selection.participantId)
+                delay(30_000L)
+            }
+        }
+    }
+    val notice = snapshot.typing[selection.conversationId]?.takeIf {
+        it.userId.equals(selection.participantId, true)
+    }
+    var typing by remember(session, selection, notice, enabled) { mutableStateOf(false) }
+    LaunchedEffect(session, selection, notice, enabled) {
+        if (enabled && notice?.isTyping == true) {
+            val remaining = 5_000L - ((System.nanoTime() - notice.receivedAtNanos) / 1_000_000L)
+            if (remaining > 0) {
+                typing = true
+                delay(remaining.coerceAtMost(5_000L))
+                typing = false
+            }
+        }
+    }
+
+    // MarkRead is conversation-level in this backend (not a per-message API).
+    // Only use it when a successful history load reveals unread incoming messages.
+    val unreadIds = chat.history.messages.filter { it.needsReadBy(session.userId) }.map { it.id }
+    LaunchedEffect(session, selection, enabled, unreadIds, chat.history.loadedPage) {
+        if (enabled && chat.history.loadedPage > 0 && unreadIds.isNotEmpty()) {
+            repeat(3) {
+                if (chat.selection != selection || chat.history.restricted) return@LaunchedEffect
+                if (sendOtp.markConversationRead(session, selection.conversationId)) return@LaunchedEffect
+                delay(1_000L)
+            }
+        }
+    }
+
+    // Existing drafts do not broadcast typing until edited. Throttle true and expire on idle.
+    LaunchedEffect(session, selection, enabled) {
+        if (!enabled) return@LaunchedEffect
+        var announced = false
+        var lastSent = 0L
+        try {
+            snapshotFlow { chat.composer.text }.drop(1).collectLatest { text ->
+                if (chat.selection != selection || chat.history.restricted) return@collectLatest
+                if (text.isBlank()) {
+                    if (announced) sendOtp.sendTyping(session, selection.conversationId, false)
+                    announced = false
+                    lastSent = 0L
+                } else {
+                    val now = System.nanoTime()
+                    if (!announced || now - lastSent >= 1_500_000_000L) {
+                        announced = true
+                        lastSent = now
+                        sendOtp.sendTyping(session, selection.conversationId, true)
+                    }
+                    delay(2_500L)
+                    sendOtp.sendTyping(session, selection.conversationId, false)
+                    announced = false
+                    lastSent = 0L
+                }
+            }
+        } finally {
+            if (announced) withContext(NonCancellable) {
+                sendOtp.sendTyping(session, selection.conversationId, false)
+            }
+        }
+    }
+    return ParticipantActivity(presence, typing)
+}

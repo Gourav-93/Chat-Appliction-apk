@@ -81,7 +81,12 @@ internal sealed interface NewChatUiState {
     data class UserFound(val user: UserSummary) : NewChatUiState
     data object UserNotFound : NewChatUiState
     data class CreatingConversation(val user: UserSummary) : NewChatUiState
-    data class ConversationCreated(val conversationId: Int) : NewChatUiState
+    data class ConversationCreated(
+        val conversationId: Int,
+        val user: UserSummary,
+        val isLocked: Boolean,
+        val isArchived: Boolean,
+    ) : NewChatUiState
     data class NetworkError(val message: String) : NewChatUiState
     data class ServerError(val message: String, val canRetry: Boolean) : NewChatUiState
     data object Unauthorized : NewChatUiState
@@ -244,7 +249,12 @@ internal class NewChatViewModel(
                     is ConversationCreationResult.Success ->
                         publish(
                             generation,
-                            NewChatUiState.ConversationCreated(result.conversationId),
+                            NewChatUiState.ConversationCreated(
+                                result.conversationId,
+                                user,
+                                result.isLocked,
+                                result.isArchived,
+                            ),
                         )
                     ConversationCreationResult.Unauthorized ->
                         publish(generation, NewChatUiState.Unauthorized)
