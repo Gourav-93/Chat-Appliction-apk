@@ -1,5 +1,5 @@
 /*
- * ConversationClient loads and parses the normal conversation list.
+ * ConversationClient loads the normal conversation list and starts new conversations.
  */
 package com.example.sandesh.data.conversations
 
@@ -10,6 +10,7 @@ import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.model.ConversationSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONException
@@ -208,6 +209,126 @@ internal object ConversationClient {
         }
     }
 
+    suspend fun createConversation(
+        session: SessionRecord,
+        receiverId: String,
+    ): ConversationCreationResult = withContext(Dispatchers.IO) {
+        try {
+            val connection = (
+                URL("${session.backendOrigin.trimEnd('/')}/api/conversations")
+                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                ).apply {
+                requestMethod = "POST"
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                useCaches = false
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer ${session.token}")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            try {
+                val request = JSONObject().put("receiverId", receiverId).toString()
+                connection.outputStream.use {
+                    it.write(request.toByteArray(Charsets.UTF_8))
+                }
+
+                when (val status = connection.responseCode) {
+                    HttpURLConnection.HTTP_OK -> {
+                        val conversationId = JSONObject(
+                            connection.inputStream.bufferedReader(Charsets.UTF_8)
+                                .use { it.readText() },
+                        ).optInt("conversationId", 0)
+                        if (conversationId > 0) {
+                            ConversationCreationResult.Success(conversationId)
+                        } else {
+                            ConversationCreationResult.Failure(
+                                "Invalid conversation response from server.",
+                                retryable = false,
+                            )
+                        }
+                    }
+                    HttpURLConnection.HTTP_UNAUTHORIZED ->
+                        ConversationCreationResult.Unauthorized
+                    HttpURLConnection.HTTP_BAD_REQUEST ->
+                        ConversationCreationResult.InvalidRequest(
+                            connection.errorMessage("Unable to start this conversation."),
+                        )
+                    HttpURLConnection.HTTP_NOT_FOUND ->
+                        ConversationCreationResult.InvalidRequest(
+                            connection.errorMessage("This user is no longer available."),
+                        )
+                    HttpURLConnection.HTTP_FORBIDDEN ->
+                        ConversationCreationResult.Failure(
+                            connection.errorMessage("This conversation is not available."),
+                            retryable = false,
+                        )
+                    HttpURLConnection.HTTP_CONFLICT ->
+                        ConversationCreationResult.Failure(
+                            connection.errorMessage(
+                                "The conversation changed. Please try again.",
+                            ),
+                            retryable = true,
+                        )
+                    423 -> ConversationCreationResult.Failure(
+                        connection.errorMessage(
+                            "This conversation is currently restricted.",
+                        ),
+                        retryable = false,
+                    )
+                    429 -> ConversationCreationResult.Failure(
+                        "Too many requests. Please wait and try again.",
+                        retryable = true,
+                    )
+                    in 500..599 -> ConversationCreationResult.Failure(
+                        connection.errorMessage(
+                            "The server could not start the conversation.",
+                        ),
+                        retryable = true,
+                    )
+                    else -> ConversationCreationResult.Failure(
+                        "Unable to start the conversation. HTTP $status",
+                        retryable = status >= 500,
+                    )
+                }
+            } finally {
+                connection.disconnect()
+            }
+        } catch (exception: IOException) {
+            coroutineContext.ensureActive()
+            ConversationCreationResult.Failure(
+                "Cannot connect to the server. Check your connection and try again.",
+                retryable = true,
+                networkFailure = true,
+            )
+        } catch (exception: JSONException) {
+            ConversationCreationResult.Failure(
+                "Invalid conversation response from server.",
+                retryable = false,
+            )
+        }
+    }
+
+    private fun HttpURLConnection.errorMessage(fallback: String): String {
+        val body = errorStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            ?.takeIf { it.isNotBlank() }
+            ?: return fallback
+        return try {
+            when {
+                body.startsWith("{") ->
+                    JSONObject(body).optString("message").ifBlank { fallback }
+                body.startsWith("\"") ->
+                    JSONObject("{\"message\":$body}")
+                        .optString("message")
+                        .ifBlank { fallback }
+                else -> body.take(240)
+            }
+        } catch (_: JSONException) {
+            fallback
+        }
+    }
+
     private fun JSONObject.optionalString(
         key: String
     ): String? {
@@ -323,4 +444,15 @@ internal class SandeshRequestTrace private constructor(private val operation: Op
         fun start(operation: Operation): SandeshRequestTrace? =
             if (BuildConfig.DEBUG) SandeshRequestTrace(operation) else null
     }
+}
+
+internal sealed interface ConversationCreationResult {
+    data class Success(val conversationId: Int) : ConversationCreationResult
+    data object Unauthorized : ConversationCreationResult
+    data class InvalidRequest(val message: String) : ConversationCreationResult
+    data class Failure(
+        val message: String,
+        val retryable: Boolean,
+        val networkFailure: Boolean = false,
+    ) : ConversationCreationResult
 }

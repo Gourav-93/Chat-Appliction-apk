@@ -77,4 +77,14 @@
     <string name="login_otp_timeout">The request timed out. Please try again.</string>
     <string name="login_otp_response_error">The backend returned an unexpected response. Please try again.</string>
     <string name="login_otp_request_error">Unable to request an OTP. Please try again.</string>
+    <string name="new_chat_title">New chat</string>
+    <string name="new_chat_mobile_label">Mobile number</string>
+    <string name="new_chat_search_action">Search</string>
+    <string name="new_chat_hint">Enter the exact mobile number of a registered Sandesh user.</string>
+    <string name="new_chat_searching">Searching for this user&#8230;</string>
+    <string name="new_chat_not_found">No registered user was found with this mobile number.</string>
+    <string name="new_chat_retry">Retry</string>
+    <string name="new_chat_unknown_user">Unknown user</string>
+    <string name="new_chat_start_action">Chat</string>
+    <string name="new_chat_created_not_visible">Conversation created or reused, but it is not visible on this page. It may be archived, locked, or outside the current results.</string>
 </resources>
