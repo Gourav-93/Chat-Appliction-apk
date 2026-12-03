@@ -1,8 +1,12 @@
 package com.example.sandesh.data.auth
 
+import com.example.sandesh.model.SharedLocation
+
+
 import com.example.sandesh.data.auth.SessionSignalRClient.Event
 import com.example.sandesh.data.auth.SessionSignalRClient.StartOutcome
 import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.MessageSendResult
 import com.example.sandesh.model.ChatActivityEvent
 import com.example.sandesh.model.ChatActivitySnapshot
@@ -78,6 +82,15 @@ internal interface SessionSignalRConnection {
     suspend fun getPresence(userId: String): UserPresencePayload? = null
     suspend fun sendTextMessage(conversationId: Int, text: String, clientMessageId: UUID): MessageSendResult =
         MessageSendResult.Disconnected
+    suspend fun sendTextMessage(
+        conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?
+    ): MessageSendResult = if (replyToMessageId == null) {
+        sendTextMessage(conversationId, text, clientMessageId)
+    } else MessageSendResult.Disconnected
+    suspend fun sendMediaMessage(conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?,
+        attachmentIds: List<String>, location: SharedLocation?): MessageSendResult = MessageSendResult.Disconnected
+    suspend fun editMessage(messageId: Int, text: String): MessageMutationResult = MessageMutationResult.Disconnected
+    suspend fun deleteMessage(messageId: Int, forEveryone: Boolean): MessageMutationResult = MessageMutationResult.Disconnected
     suspend fun close()
 }
 
@@ -121,6 +134,15 @@ private object DefaultSessionSignalRConnectionFactory : SessionSignalRConnection
 
             override suspend fun sendTextMessage(conversationId: Int, text: String, clientMessageId: UUID) =
                 client.sendTextMessage(conversationId, text, clientMessageId)
+            override suspend fun sendTextMessage(
+                conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?
+            ) = client.sendTextMessage(conversationId, text, clientMessageId, replyToMessageId)
+            override suspend fun sendMediaMessage(conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?,
+                attachmentIds: List<String>, location: SharedLocation?) =
+                client.sendTextMessage(conversationId, text, clientMessageId, replyToMessageId, attachmentIds, location)
+            override suspend fun editMessage(messageId: Int, text: String) = client.editMessage(messageId, text)
+            override suspend fun deleteMessage(messageId: Int, forEveryone: Boolean) =
+                client.deleteMessage(messageId, forEveryone)
 
             override suspend fun close() {
                 client.close()
@@ -147,6 +169,7 @@ internal class SessionSignalRCoordinator(
     private val lifecycleLock = Any()
     private val historyMutex = Mutex()
     private val sendMutex = Mutex()
+    private val mutationMutex = Mutex()
     private val mutableContentRevision = MutableStateFlow(ContentRevision())
     val contentRevision = mutableContentRevision.asStateFlow()
     private val mutableActivity = MutableStateFlow(ChatActivitySnapshot())
@@ -231,6 +254,9 @@ internal class SessionSignalRCoordinator(
         conversationId: Int,
         text: String,
         clientMessageId: UUID,
+        replyToMessageId: Int? = null,
+        attachmentIds: List<String> = emptyList(),
+        location: SharedLocation? = null,
     ): MessageSendResult = sendMutex.withLock {
         val connection = synchronized(lifecycleLock) {
             activeConnection.takeIf {
@@ -238,7 +264,8 @@ internal class SessionSignalRCoordinator(
                         mutableState.value == SessionSignalRConnectionState.Connected
             }
         } ?: return@withLock MessageSendResult.Disconnected
-        val result = connection.sendTextMessage(conversationId, text, clientMessageId)
+        val result = if (attachmentIds.isEmpty() && location == null) connection.sendTextMessage(conversationId, text, clientMessageId, replyToMessageId)
+        else connection.sendMediaMessage(conversationId, text, clientMessageId, replyToMessageId, attachmentIds, location)
         synchronized(lifecycleLock) {
             if (activeConnection === connection && owner?.matches(expectedOwner) == true &&
                 activeConnectionGeneration == generation) {
@@ -251,6 +278,44 @@ internal class SessionSignalRCoordinator(
             } else {
                 MessageSendResult.Unconfirmed("Connection changed. Send may have completed.")
             }
+        }
+    }
+
+    suspend fun editMessage(
+        expectedOwner: SessionSignalROwner, messageId: Int, text: String
+    ): MessageMutationResult = mutationMutex.withLock {
+        val connection = currentConnection(expectedOwner) ?: return@withLock MessageMutationResult.Disconnected
+        val result = connection.editMessage(messageId, text)
+        synchronized(lifecycleLock) {
+            if (activeConnection !== connection || owner?.matches(expectedOwner) != true ||
+                activeConnectionGeneration != generation) {
+                return@synchronized MessageMutationResult.Unconfirmed("Connection changed. Refresh before retrying.")
+            }
+            when (result) {
+                is MessageMutationResult.Edited, MessageMutationResult.Deleted -> invalidateContent(false)
+                MessageMutationResult.Restricted -> invalidateContent(true)
+                else -> Unit
+            }
+            result
+        }
+    }
+
+    suspend fun deleteMessage(
+        expectedOwner: SessionSignalROwner, messageId: Int, forEveryone: Boolean
+    ): MessageMutationResult = mutationMutex.withLock {
+        val connection = currentConnection(expectedOwner) ?: return@withLock MessageMutationResult.Disconnected
+        val result = connection.deleteMessage(messageId, forEveryone)
+        synchronized(lifecycleLock) {
+            if (activeConnection !== connection || owner?.matches(expectedOwner) != true ||
+                activeConnectionGeneration != generation) {
+                return@synchronized MessageMutationResult.Unconfirmed("Connection changed. Refresh before retrying.")
+            }
+            when (result) {
+                is MessageMutationResult.Edited, MessageMutationResult.Deleted -> invalidateContent(false)
+                MessageMutationResult.Restricted -> invalidateContent(true)
+                else -> Unit
+            }
+            result
         }
     }
 
@@ -362,6 +427,9 @@ internal class SessionSignalRCoordinator(
                                 owner?.matches(expectedOwner) == true) {
                                 val snapshot = mutableActivity.value
                                 when (received) {
+                                    is ChatActivityEvent.Edited,
+                                    is ChatActivityEvent.DeletedForMe,
+                                    is ChatActivityEvent.DeletedForEveryone -> Unit
                                     is ChatActivityEvent.Incoming -> received.messages.forEach { message ->
                                         if (message.id > 0 && !message.isDeletedForEveryone &&
                                             message.receiverId.equals(expectedOwner.userId, true) &&

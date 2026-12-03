@@ -31,6 +31,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
+import com.example.sandesh.data.preferences.LocalUiPreferences
+import com.example.sandesh.data.preferences.LocalContactNames
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -71,6 +74,7 @@ import com.example.sandesh.ui.chats.ChatScreen
 import com.example.sandesh.ui.chats.ChatViewModel
 import com.example.sandesh.ui.chats.observeParticipantActivity
 import com.example.sandesh.ui.chats.MessageHistoryGateway
+import com.example.sandesh.ui.chats.MessageMutationGateway
 import com.example.sandesh.ui.chats.MessageSendGateway
 import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.ui.chats.NewChatScreen
@@ -97,7 +101,17 @@ class MainActivity : ComponentActivity() {
         val newChatFlow = ViewModelProvider(this)[NewChatViewModel::class.java]
         val chatFlow = ViewModelProvider(this)[ChatViewModel::class.java]
         setContent {
-            SandeshTheme {
+            val preferences = remember { LocalUiPreferences(applicationContext) }
+            var darkTheme by remember { mutableStateOf(preferences.darkTheme()) }
+            val authenticated = otpFlow?.authenticationState is AuthenticationState.Authenticated
+            // Existing login screens have fixed dark backgrounds; keep their contrast intact.
+            val effectiveDark = if (authenticated) darkTheme else true
+            LaunchedEffect(effectiveDark) {
+                val style = if (effectiveDark) SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                else SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            }
+            SandeshTheme(darkTheme = effectiveDark, dynamicColor = false) {
                 val snackbar = remember { SnackbarHostState() }
                 val state = otpFlow?.authenticationState
                 val signedOut = state as? AuthenticationState.Unauthenticated
@@ -119,7 +133,9 @@ class MainActivity : ComponentActivity() {
                 ) { innerPadding ->
                     if (otpFlow != null && state != null) {
                         AuthenticationContent(
-                            innerPadding, otpFlow, newChatFlow, chatFlow, state, foreground
+                            innerPadding, otpFlow, newChatFlow, chatFlow, state, foreground,
+                            darkTheme = darkTheme,
+                            onToggleTheme = { darkTheme = !darkTheme; preferences.saveDarkTheme(darkTheme) }
                         )
                     } else {
                         MobileNumberScreen(contentPadding = innerPadding)
@@ -184,7 +200,9 @@ private fun AuthenticationContent(
     newChat: NewChatViewModel,
     chat: ChatViewModel,
     state: AuthenticationState,
-    foreground: Boolean
+    foreground: Boolean,
+    darkTheme: Boolean,
+    onToggleTheme: () -> Unit,
 ) {
     LaunchedEffect(state) {
         if (state !is AuthenticationState.Authenticated) {
@@ -210,6 +228,10 @@ private fun AuthenticationContent(
         AuthenticationState.Invalidating -> SessionProgress(padding, R.string.login_session_invalidating)
         AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress)
         is AuthenticationState.Authenticated -> {
+            val context = LocalContext.current.applicationContext
+            val contactNames = remember(state.session) {
+                LocalContactNames(context, state.session.backendOrigin, state.session.userId)
+            }
             var showLogoutConfirmation by remember(state.session) {
                 mutableStateOf(false)
             }
@@ -236,9 +258,20 @@ private fun AuthenticationContent(
             }
 
             val sendGateway = remember(sendOtp) {
-                MessageSendGateway { session, conversationId, text, operationId ->
-                    sendOtp.sendTextMessage(session, conversationId, text, operationId)
+                MessageSendGateway { session, conversationId, text, operationId, replyToMessageId ->
+                    sendOtp.sendTextMessage(session, conversationId, text, operationId, replyToMessageId)
                 }
+            }
+            val mediaGateway = remember(sendOtp) {
+                com.example.sandesh.ui.chats.MediaSendGateway { session, conversationId, text, operationId, replyId, ids, location ->
+                    sendOtp.sendTextMessage(session, conversationId, text, operationId, replyId, ids, location)
+                }
+            }
+            val mutationGateway = remember(sendOtp) {
+                MessageMutationGateway(
+                    edit = sendOtp::editMessage,
+                    delete = sendOtp::deleteMessage,
+                )
             }
             LaunchedEffect(state.session, signalRState) {
                 chat.bindSession(state.session)
@@ -312,14 +345,36 @@ private fun AuthenticationContent(
                         contentPadding = padding,
                         session = state.session,
                         selection = selectedChat,
+                        contactAlias = contactNames.get(selectedChat.participantId),
+                        onSaveContactAlias = { value ->
+                            if (chat.selection == selectedChat && !chat.history.restricted && !selectedChat.isLocked &&
+                                (sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === state.session) {
+                                contactNames.save(selectedChat.participantId, value)
+                            } else false
+                        },
                         history = chat.history,
                         composer = chat.composer,
+                        actions = chat.actions,
                         participantActivity = participantActivity,
                         receipts = activity.receipts,
                         connected = signalRState == SessionSignalRConnectionState.Connected,
                         onDraftChange = chat::updateDraft,
-                        onSend = { chat.sendMessage(sendGateway) },
+                        onSend = { chat.submitComposer(sendGateway, mutationGateway, mediaGateway) },
+                        mediaAuthorized = { sendOtp.canUseMedia(state.session) && chat.selection == selectedChat && !chat.history.restricted && !selectedChat.isLocked },
+                        onAttachment = { chat.addAttachment(state.session, selectedChat.conversationId, it) },
+                        onRemoveAttachment = chat::removeAttachment,
+                        onLocation = chat::setLocation,
                         onDiscardDraft = chat::discardDraft,
+                        onSelectMessage = chat::selectMessage,
+                        onDismissActions = chat::dismissMessageActions,
+                        onReply = chat::beginReply,
+                        onCancelReply = chat::cancelReply,
+                        onEdit = chat::beginEdit,
+                        onCancelEdit = chat::cancelEdit,
+                        onMessageInfo = chat::showMessageInfo,
+                        onRequestDelete = chat::requestDelete,
+                        onCancelDelete = chat::cancelDelete,
+                        onConfirmDelete = { chat.confirmDelete(mutationGateway) },
                         onBack = chat::closeConversation,
                         onRetry = chat::retry,
                         onLoadOlder = chat::loadOlder,
@@ -341,6 +396,9 @@ private fun AuthenticationContent(
                         contentPadding = padding,
                         session = state.session,
                         onLogout = { showLogoutConfirmation = true },
+                        darkTheme = darkTheme,
+                        onToggleTheme = onToggleTheme,
+                        contactAlias = contactNames::get,
                         onUnauthorized = {
                             sendOtp.onConversationUnauthorized(state.session)
                         },

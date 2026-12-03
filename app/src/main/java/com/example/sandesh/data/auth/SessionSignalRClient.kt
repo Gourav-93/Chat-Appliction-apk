@@ -3,9 +3,14 @@
  */
 package com.example.sandesh.data.auth
 
+import com.example.sandesh.model.SharedLocation
+
+
 import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.MessageSendResult
 import com.example.sandesh.model.ChatActivityEvent
+import com.example.sandesh.model.MessageDeletionPayload
 import com.example.sandesh.model.MessageReceiptPayload
 import com.example.sandesh.model.PrivateDeliveryPayload
 import com.example.sandesh.model.TypingNotice
@@ -47,6 +52,9 @@ private const val SessionReplacedEvent = "SessionReplaced"
 private const val MessageHistoryEvent = "MessageHistory"
 private const val GetMessagesMethod = "GetMessages"
 private const val SendMessageMethod = "SendMessage"
+private const val EditMessageMethod = "EditMessage"
+private const val DeleteForMeMethod = "DeleteMessageForMe"
+private const val DeleteForEveryoneMethod = "DeleteMessageForEveryone"
 private const val SendTimeoutMillis = 20_000L
 private const val HttpTimeoutMillis = 15_000L
 private const val HistoryTimeoutMillis = 20_000L
@@ -131,10 +139,7 @@ internal class SessionSignalRClient(
     // These events invalidate server-authoritative history rather than caching private payloads.
     // Subscribe before start so startup PendingMessages is not missed.
     private val contentSubscriptions = listOf(
-        "MessageEdited" to false,
         "ConversationUnreadChanged" to false,
-        "MessageDeletedForMe" to true,
-        "MessageDeletedForEveryone" to true,
         "ConversationVisibilityChanged" to true,
         "PrivacyStateChanged" to true,
     ).map { (eventName, sensitive) ->
@@ -163,6 +168,22 @@ internal class SessionSignalRClient(
     }
 
     private val activitySubscriptions = listOf(
+        connection.on("MessageEdited", { payload: SignalRMessagePayload? ->
+            payload?.let { emitActivity(ChatActivityEvent.Edited(it)) }
+            invalidateIncoming()
+        }, SignalRMessagePayload::class.java),
+        connection.on("MessageDeletedForMe", { payload: MessageDeletionPayload? ->
+            if (payload != null && payload.messageId > 0 && payload.conversationId > 0) {
+                emitActivity(ChatActivityEvent.DeletedForMe(payload.messageId, payload.conversationId))
+            }
+            invalidateIncoming()
+        }, MessageDeletionPayload::class.java),
+        connection.on("MessageDeletedForEveryone", { payload: MessageDeletionPayload? ->
+            if (payload != null && payload.messageId > 0 && payload.conversationId > 0) {
+                emitActivity(ChatActivityEvent.DeletedForEveryone(payload.messageId, payload.conversationId))
+            }
+            invalidateIncoming()
+        }, MessageDeletionPayload::class.java),
         connection.on("ReceiveMessage", { payload: SignalRMessagePayload? ->
             payload?.let { emitActivity(ChatActivityEvent.Incoming(listOf(it))) }
             invalidateIncoming()
@@ -382,18 +403,26 @@ internal class SessionSignalRClient(
         conversationId: Int,
         text: String,
         clientMessageId: UUID,
+        replyToMessageId: Int? = null,
+        attachmentIds: List<String> = emptyList(),
+        location: SharedLocation? = null,
     ): MessageSendResult = withContext(Dispatchers.IO) {
         val body = text.trim()
-        if (conversationId < 1 || body.isEmpty() || body.length > 5000 ||
-            clientMessageId == UUID(0L, 0L)) {
+        if (conversationId < 1 || (body.isEmpty() && attachmentIds.isEmpty() && location == null) || body.length > 5000 ||
+            attachmentIds.any { !com.example.sandesh.model.validAttachmentId(it) } || attachmentIds.distinct().size != attachmentIds.size ||
+            (location != null && (!location.isValid() || attachmentIds.isNotEmpty())) ||
+            clientMessageId == UUID(0L, 0L) || (replyToMessageId != null && replyToMessageId < 1)) {
             return@withContext MessageSendResult.InvalidRequest("Enter a message of 1–5000 characters.")
         }
-        val payload = mapOf(
+        val payload = mutableMapOf<String, Any>(
             "conversationId" to conversationId,
             "text" to body,
             "clientMessageId" to clientMessageId.toString(),
-            "attachmentIds" to emptyList<String>(),
-        )
+            "attachmentIds" to attachmentIds,
+        ).apply {
+            replyToMessageId?.let { put("replyToMessageId", it) }
+            location?.let { put("location", mapOf("latitude" to it.latitude, "longitude" to it.longitude)) }
+        }
         try {
             val invocation = synchronized(lifecycleLock) {
                 if (mutableState.value != State.Connected || bearer.get() == null) null
@@ -415,6 +444,55 @@ internal class SessionSignalRClient(
         } catch (_: Exception) {
             MessageSendResult.Unconfirmed("Send not confirmed. Retry uses the same message ID.")
         }
+    }
+
+    suspend fun editMessage(messageId: Int, text: String): MessageMutationResult =
+        withContext(NonCancellable + Dispatchers.IO) {
+            val body = text.trim()
+            if (messageId < 1 || body.length !in 1..5000) {
+                return@withContext MessageMutationResult.Rejected("Message must contain 1 to 5,000 characters.")
+            }
+            val task = synchronized(lifecycleLock) {
+                if (mutableState.value == State.Connected && bearer.get() != null) {
+                    connection.invoke(SignalRMessagePayload::class.java, EditMessageMethod, messageId, mapOf("text" to body))
+                } else null
+            } ?: return@withContext MessageMutationResult.Disconnected
+            val outcome = withTimeoutOrNull(SendTimeoutMillis) { task.awaitValueOrFailure() }
+                ?: return@withContext MessageMutationResult.Unconfirmed("Edit not confirmed. Refresh before retrying.")
+            val failure = outcome.second
+            when {
+                failure != null -> classifyMutationFailure(failure, "Unable to edit this message.")
+                outcome.first == null -> MessageMutationResult.Unconfirmed("Edit not confirmed. Refresh before retrying.")
+                else -> outcome.first!!.toChatMessage(outcome.first!!.conversationId)?.let(MessageMutationResult::Edited)
+                    ?: MessageMutationResult.Rejected("The server returned an invalid edited message.")
+            }
+        }
+
+    suspend fun deleteMessage(messageId: Int, forEveryone: Boolean): MessageMutationResult =
+        withContext(NonCancellable + Dispatchers.IO) {
+            if (messageId < 1) return@withContext MessageMutationResult.Rejected("Invalid message.")
+            val task = synchronized(lifecycleLock) {
+                if (mutableState.value == State.Connected && bearer.get() != null) {
+                    connection.invoke(if (forEveryone) DeleteForEveryoneMethod else DeleteForMeMethod, messageId)
+                } else null
+            } ?: return@withContext MessageMutationResult.Disconnected
+            val outcome = withTimeoutOrNull(SendTimeoutMillis) { Unit to task.awaitFailure() }
+                ?: return@withContext MessageMutationResult.Unconfirmed("Deletion not confirmed. Refresh before retrying.")
+            val failure = outcome.second
+            if (failure == null) MessageMutationResult.Deleted
+            else classifyMutationFailure(failure, "Unable to delete this message.")
+        }
+
+    private fun classifyMutationFailure(failure: Throwable, fallback: String): MessageMutationResult = when {
+        failure.containsMessage("privacy_access_required:") ||
+            failure.containsMessage("conversation_unavailable:") ||
+            failure.containsMessage("Unlock Locked Chats") -> MessageMutationResult.Restricted
+        failure.containsMessage("only your own") || failure.containsMessage("15 minutes") ||
+            failure.containsMessage("48 hours") || failure.containsMessage("Message unavailable") ||
+            failure.containsMessage("Message not found") || failure.containsMessage("text-only") ||
+            failure.containsMessage("contact_blocked:") || failure.containsMessage("changed while") ->
+                MessageMutationResult.Rejected(failure.safeMessage(fallback))
+        else -> MessageMutationResult.Unconfirmed(fallback)
     }
 
     suspend fun close(): CloseOutcome {
@@ -532,4 +610,28 @@ private suspend fun Completable.awaitSuccess(): Boolean = suspendCancellableCoro
     val observer = subscribe({ continuation.resume(true) }, { continuation.resume(false) })
     // Disposing this observer does not stop the SDK's underlying connection attempt.
     continuation.invokeOnCancellation { observer.dispose() }
+}
+
+private suspend fun <T : Any> Single<T>.awaitValueOrFailure(): Pair<T?, Throwable?> =
+    suspendCancellableCoroutine { continuation ->
+        val observer = subscribe(
+            { value -> continuation.resume(value to null) },
+            { failure -> continuation.resume(null to failure) },
+        )
+        continuation.invokeOnCancellation { observer.dispose() }
+    }
+
+private fun Throwable.safeMessage(fallback: String): String {
+    val allowed = listOf(
+        "You can edit only your own messages.",
+        "Only text-only messages can be edited.",
+        "Messages can be edited for 15 minutes after sending.",
+        "This message changed while you were editing it. Reload and try again.",
+        "You can delete only your own messages.",
+        "Messages can be deleted for everyone for 48 hours after sending.",
+        "Message unavailable.",
+        "Message not found.",
+        "Unblock this contact before editing messages.",
+    )
+    return allowed.firstOrNull { containsMessage(it) } ?: fallback
 }

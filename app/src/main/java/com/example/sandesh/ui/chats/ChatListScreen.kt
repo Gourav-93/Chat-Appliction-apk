@@ -27,6 +27,8 @@ import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.conversations.ConversationClient
 import com.example.sandesh.data.conversations.ConversationResult
 import com.example.sandesh.model.ConversationSummary
+import com.example.sandesh.model.contactDisplayName
+import com.example.sandesh.model.matchesContactQuery
 
 @Composable
 internal fun ChatListScreen(
@@ -44,7 +46,10 @@ internal fun ChatListScreen(
     },
     highlightedConversationId: Int? = null,
     sessionNotice: String? = null,
-    signalRState: SessionSignalRConnectionState = SessionSignalRConnectionState.Disconnected
+    signalRState: SessionSignalRConnectionState = SessionSignalRConnectionState.Disconnected,
+    darkTheme: Boolean = true,
+    onToggleTheme: () -> Unit = {},
+    contactAlias: (String) -> String? = { null },
 ) {
 
     var pageNumber by rememberSaveable(session.userId) {
@@ -56,6 +61,7 @@ internal fun ChatListScreen(
     }
 
     val listState = rememberLazyListState()
+    var query by remember(session, sensitiveRevision) { mutableStateOf("") }
 
     var result by remember(session, sensitiveRevision) {
         mutableStateOf<ConversationResult?>(null)
@@ -104,209 +110,136 @@ internal fun ChatListScreen(
                     .padding(bottom = 88.dp)
             ) {
 
-            // Dashboard Header
+                // Dashboard Header
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
 
-                verticalAlignment =
-                    Alignment.CenterVertically
-            ) {
-
-                Column(
-                    modifier = Modifier.weight(1f)
+                    verticalAlignment =
+                        Alignment.CenterVertically
                 ) {
+
+                    Column(
+                        modifier = Modifier.weight(1f)
+                    ) {
+
+                        Text(
+                            text = "Sandesh",
+                            style = MaterialTheme
+                                .typography.headlineSmall
+                        )
+
+                        Text(
+                            text = "Welcome, ${
+                                session.userName.ifBlank {
+                                    session.mobileNumber.orEmpty()
+                                }
+                            }",
+
+                            style = MaterialTheme
+                                .typography.bodyMedium,
+
+                            maxLines = 1,
+
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    TextButton(
+                        onClick = {
+                            refreshCount++
+                        },
+
+                        enabled = result != null
+                    ) {
+
+                        Text("Refresh")
+                    }
+
+                    DashboardProfileMenu(session, darkTheme, onToggleTheme, onLogout)
+                }
+
+                // Preserve existing session feedback.
+
+                if (sessionNotice != null) {
 
                     Text(
-                        text = "Sandesh",
-                        style = MaterialTheme
-                            .typography.headlineSmall
-                    )
+                        text = sessionNotice,
 
+                        modifier = Modifier.padding(
+                            horizontal = 16.dp,
+                            vertical = 8.dp
+                        ),
+
+                        style = MaterialTheme
+                            .typography.bodySmall,
+
+                        color = MaterialTheme
+                            .colorScheme.onSurfaceVariant
+                    )
+                }
+
+                val connectionStatus = when (signalRState) {
+                    SessionSignalRConnectionState.Connecting -> R.string.chat_connection_connecting
+                    SessionSignalRConnectionState.Reconnecting -> R.string.chat_connection_reconnecting
+                    SessionSignalRConnectionState.Disconnected ->
+                        R.string.chat_connection_disconnected.takeIf { sessionNotice == null }
+                    SessionSignalRConnectionState.Connected -> null
+                }
+
+                if (connectionStatus != null) {
                     Text(
-                        text = "Welcome, ${
-                            session.userName.ifBlank {
-                                session.mobileNumber.orEmpty()
-                            }
-                        }",
-
-                        style = MaterialTheme
-                            .typography.bodyMedium,
-
-                        maxLines = 1,
-
-                        overflow = TextOverflow.Ellipsis
+                        text = stringResource(connectionStatus),
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
 
-                TextButton(
-                    onClick = {
-                        refreshCount++
-                    },
-
-                    enabled = result != null
-                ) {
-
-                    Text("Refresh")
-                }
-
-                TextButton(
-                    onClick = onLogout
-                ) {
-
-                    Text("Logout")
-                }
-            }
-
-            // Preserve existing session feedback.
-
-            if (sessionNotice != null) {
+                HorizontalDivider()
 
                 Text(
-                    text = sessionNotice,
+                    text = "Chats",
 
-                    modifier = Modifier.padding(
-                        horizontal = 16.dp,
-                        vertical = 8.dp
-                    ),
+                    modifier = Modifier.padding(16.dp),
 
                     style = MaterialTheme
-                        .typography.bodySmall,
-
-                    color = MaterialTheme
-                        .colorScheme.onSurfaceVariant
+                        .typography.titleLarge
                 )
-            }
 
-            val connectionStatus = when (signalRState) {
-                SessionSignalRConnectionState.Connecting -> R.string.chat_connection_connecting
-                SessionSignalRConnectionState.Reconnecting -> R.string.chat_connection_reconnecting
-                SessionSignalRConnectionState.Disconnected ->
-                    R.string.chat_connection_disconnected.takeIf { sessionNotice == null }
-                SessionSignalRConnectionState.Connected -> null
-            }
-
-            if (connectionStatus != null) {
-                Text(
-                    text = stringResource(connectionStatus),
-                    modifier = Modifier
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it.take(200) },
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    singleLine = true,
+                    label = { Text("Search chats by name or mobile") },
+                    trailingIcon = { if (query.isNotEmpty()) TextButton(onClick = { query = "" }) { Text("Clear") } },
                 )
-            }
 
-            HorizontalDivider()
+                // Handle API response
 
-            Text(
-                text = "Chats",
+                when (val currentResult = result) {
 
-                modifier = Modifier.padding(16.dp),
+                    null,
+                    ConversationResult.Unauthorized -> {
 
-                style = MaterialTheme
-                    .typography.titleLarge
-            )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
 
-            // Handle API response
-
-            when (val currentResult = result) {
-
-                null,
-                ConversationResult.Unauthorized -> {
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth(),
-
-                        contentAlignment = Alignment.Center
-                    ) {
-
-                        CircularProgressIndicator()
-                    }
-                }
-
-                is ConversationResult.Failure -> {
-
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .padding(24.dp),
-
-                        contentAlignment = Alignment.Center
-                    ) {
-
-                        Column(
-                            horizontalAlignment =
-                                Alignment.CenterHorizontally
+                            contentAlignment = Alignment.Center
                         ) {
 
-                            Text(
-                                text = currentResult.message
-                            )
-
-                            Spacer(
-                                modifier = Modifier.height(12.dp)
-                            )
-
-                            Button(
-                                onClick = {
-
-                                    result = null
-
-                                    refreshCount++
-                                }
-                            ) {
-
-                                Text("Retry")
-                            }
-                            if (pageNumber > 1) {
-                                TextButton(onClick = { result = null; pageNumber-- }) {
-                                    Text("Previous page")
-                                }
-                            }
+                            CircularProgressIndicator()
                         }
                     }
-                }
 
-                is ConversationResult.Success -> {
-
-                    val conversations =
-                        currentResult.conversations
-
-                    if (currentResult.fromCache) {
-                        Text(
-                            text = "Offline - showing saved chats. Updates may be out of date.",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    if (
-                        highlightedConversationId != null &&
-                        conversations.none {
-                            it.conversationId == highlightedConversationId
-                        }
-                    ) {
-                        Text(
-                            text = stringResource(
-                                R.string.new_chat_created_not_visible,
-                            ),
-                            modifier = Modifier.padding(
-                                horizontal = 16.dp,
-                                vertical = 8.dp,
-                            ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    if (conversations.isEmpty()) {
+                    is ConversationResult.Failure -> {
 
                         Box(
                             modifier = Modifier
@@ -317,98 +250,185 @@ internal fun ChatListScreen(
                             contentAlignment = Alignment.Center
                         ) {
 
-                            Text(
-                                text = if (pageNumber == 1) {
-                                    "No conversations yet."
-                                } else {
-                                    "No more conversations."
+                            Column(
+                                horizontalAlignment =
+                                    Alignment.CenterHorizontally
+                            ) {
+
+                                Text(
+                                    text = currentResult.message
+                                )
+
+                                Spacer(
+                                    modifier = Modifier.height(12.dp)
+                                )
+
+                                Button(
+                                    onClick = {
+
+                                        result = null
+
+                                        refreshCount++
+                                    }
+                                ) {
+
+                                    Text("Retry")
                                 }
+                                if (pageNumber > 1) {
+                                    TextButton(onClick = { result = null; pageNumber-- }) {
+                                        Text("Previous page")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    is ConversationResult.Success -> {
+
+                        val conversations =
+                            currentResult.conversations
+                        val filtered = conversations.filter { it.matchesContactQuery(query, contactAlias(it.otherUserId)) }
+                        if (query.isNotBlank()) Text(
+                            "Searching this page. Use Previous / Next for other chats.",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        if (currentResult.fromCache) {
+                            Text(
+                                text = "Offline - showing saved chats. Updates may be out of date.",
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
 
-                    } else {
-
-                        LazyColumn(
-                            state = listState,
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
+                        if (
+                            highlightedConversationId != null &&
+                            conversations.none {
+                                it.conversationId == highlightedConversationId
+                            }
                         ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.new_chat_created_not_visible,
+                                ),
+                                modifier = Modifier.padding(
+                                    horizontal = 16.dp,
+                                    vertical = 8.dp,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
 
-                            items(
-                                items = conversations,
+                        if (filtered.isEmpty()) {
 
-                                key = {
-                                    it.conversationId
-                                }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
 
-                            ) { conversation ->
+                                contentAlignment = Alignment.Center
+                            ) {
 
-                                ConversationRow(
-                                    conversation = conversation,
-                                    highlighted = conversation.conversationId ==
-                                            highlightedConversationId,
-                                    onClick = { onConversationSelected(conversation) },
+                                Text(
+                                    text = if (query.isNotBlank()) {
+                                        "No matching chats on this page."
+                                    } else if (pageNumber == 1) {
+                                        "No conversations yet."
+                                    } else {
+                                        "No more conversations."
+                                    }
                                 )
+                            }
 
-                                HorizontalDivider(
-                                    modifier = Modifier.padding(
-                                        start = 76.dp
+                        } else {
+
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                            ) {
+
+                                items(
+                                    items = filtered,
+
+                                    key = {
+                                        it.conversationId
+                                    }
+
+                                ) { conversation ->
+
+                                    ConversationRow(
+                                        conversation = conversation,
+                                        alias = contactAlias(conversation.otherUserId),
+                                        highlighted = conversation.conversationId ==
+                                                highlightedConversationId,
+                                        onClick = { onConversationSelected(conversation) },
                                     )
-                                )
+
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(
+                                            start = 76.dp
+                                        )
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    // Pagination Controls
+                        // Pagination Controls
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp),
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp),
 
-                        horizontalArrangement =
-                            Arrangement.SpaceBetween,
+                            horizontalArrangement =
+                                Arrangement.SpaceBetween,
 
-                        verticalAlignment =
-                            Alignment.CenterVertically
-                    ) {
-
-                        TextButton(
-                            enabled = pageNumber > 1,
-
-                            onClick = {
-
-                                result = null
-
-                                pageNumber--
-                            }
+                            verticalAlignment =
+                                Alignment.CenterVertically
                         ) {
 
-                            Text("Previous")
-                        }
+                            TextButton(
+                                enabled = pageNumber > 1,
 
-                        Text(
-                            text = "Page $pageNumber"
-                        )
+                                onClick = {
 
-                        TextButton(
-                            enabled = conversations.size ==
-                                    ConversationClient.PAGE_SIZE,
+                                    result = null
 
-                            onClick = {
+                                    pageNumber--
+                                }
+                            ) {
 
-                                result = null
-
-                                pageNumber++
+                                Text("Previous")
                             }
-                        ) {
 
-                            Text("Next")
+                            Text(
+                                text = "Page $pageNumber"
+                            )
+
+                            TextButton(
+                                enabled = conversations.size ==
+                                        ConversationClient.PAGE_SIZE,
+
+                                onClick = {
+
+                                    result = null
+
+                                    pageNumber++
+                                }
+                            ) {
+
+                                Text("Next")
+                            }
                         }
                     }
                 }
-            }
             }
 
             FloatingActionButton(
@@ -431,15 +451,11 @@ internal fun ChatListScreen(
 private fun ConversationRow(
     conversation: ConversationSummary,
     highlighted: Boolean,
+    alias: String?,
     onClick: () -> Unit,
 ) {
 
-    val contactName =
-        conversation.otherUserName.ifBlank {
-
-            conversation.otherUserMobileNumber
-                ?: "Unknown user"
-        }
+    val contactName = contactDisplayName(conversation.otherUserName, conversation.otherUserMobileNumber, alias)
 
     Row(
         modifier = Modifier

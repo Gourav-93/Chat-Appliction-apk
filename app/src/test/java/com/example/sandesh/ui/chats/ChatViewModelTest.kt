@@ -9,6 +9,7 @@ import java.util.UUID
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.SignalRMessagePayload
+import com.example.sandesh.model.SignalRReplyPreviewPayload
 import com.example.sandesh.model.toChatMessage
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +45,14 @@ class ChatViewModelTest {
             text = "Hello"
             sentAt = "2026-12-03T10:15:30.123Z"
             type = 0
+            editedAt = "2026-12-03T10:16:00Z"
+            replyToMessageId = 6
+            replyPreview = SignalRReplyPreviewPayload().apply {
+                senderId = session.userId
+                senderName = "Current user"
+                text = "Original"
+                sentAt = "2026-12-03T10:14:00Z"
+            }
         }
 
         val message = payload.toChatMessage(expectedConversationId = 42)
@@ -51,6 +60,9 @@ class ChatViewModelTest {
         assertEquals(7, message?.id)
         assertEquals("Hello", message?.text)
         assertEquals("Other user", message?.senderName)
+        assertEquals("2026-12-03T10:16:00Z", message?.editedAt)
+        assertEquals(6, message?.replyToMessageId)
+        assertEquals("Original", message?.replyPreview?.text)
         assertNull(payload.toChatMessage(expectedConversationId = 99))
     }
 
@@ -187,7 +199,7 @@ class ChatViewModelTest {
         })
         vm.updateDraft("Hello")
         val ids = mutableListOf<UUID>()
-        val sender = MessageSendGateway { _, _, _, id ->
+        val sender = MessageSendGateway { _, _, _, id, _ ->
             ids += id
             if (ids.size == 1) MessageSendResult.Unconfirmed("Unknown") else MessageSendResult.Accepted
         }
@@ -207,7 +219,7 @@ class ChatViewModelTest {
         })
         vm.updateDraft("Hello")
         var calls = 0
-        vm.sendMessage(MessageSendGateway { _, _, _, _ -> calls++; MessageSendResult.Accepted })
+        vm.sendMessage(MessageSendGateway { _, _, _, _, _ -> calls++; MessageSendResult.Accepted })
         assertEquals(0, calls)
         assertEquals("Hello", vm.composer.text)
     }
@@ -244,7 +256,7 @@ class ChatViewModelTest {
         assertEquals(0, vm.history.loadedPage)
         vm.updateDraft("Hello offline")
         var calls = 0
-        vm.sendMessage(MessageSendGateway { _, _, _, _ -> calls++; MessageSendResult.Accepted })
+        vm.sendMessage(MessageSendGateway { _, _, _, _, _ -> calls++; MessageSendResult.Accepted })
         assertEquals(0, calls)
         online = true
         vm.onConnectionStateChanged(SessionSignalRConnectionState.Connected)
