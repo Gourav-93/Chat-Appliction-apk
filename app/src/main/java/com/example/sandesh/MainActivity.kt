@@ -30,6 +30,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -78,16 +79,30 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        )
+        val defaultSystemBars = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = defaultSystemBars, navigationBarStyle = defaultSystemBars)
         val otpFlow = sendOtp
         val newChatFlow = ViewModelProvider(this)[NewChatViewModel::class.java]
         setContent {
             SandeshTheme {
                 val snackbar = remember { SnackbarHostState() }
                 val state = otpFlow?.authenticationState
+                val showMobileNumber = when {
+                    otpFlow == null -> true
+                    state is AuthenticationState.Unauthenticated || state == AuthenticationState.Authenticating ->
+                        otpFlow.verificationNumber == null
+                    else -> false
+                }
+                if (showMobileNumber) {
+                    DisposableEffect(Unit) {
+                        // Older navigation bars use the dark scrim when dark icons are unavailable.
+                        val loginSystemBars = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
+                        enableEdgeToEdge(statusBarStyle = loginSystemBars, navigationBarStyle = loginSystemBars)
+                        onDispose {
+                            enableEdgeToEdge(statusBarStyle = defaultSystemBars, navigationBarStyle = defaultSystemBars)
+                        }
+                    }
+                }
                 val signedOut = state as? AuthenticationState.Unauthenticated
                 val notice = signedOut?.noticeRes?.let {
                     val message = stringResource(it)

@@ -1,13 +1,13 @@
 <!-- English copy for Sandesh sign-in, profile setup, and session recovery. -->
 <resources>
     <string name="app_name">Sandesh</string>
-    <string name="login_welcome">Welcome to %1$s</string>
-    <string name="login_subtitle">Enter your number to continue</string>
+    <string name="login_phone_number_title">Enter your number</string>
+    <string name="login_subtitle">We\'ll send you a verification code.</string>
     <string name="login_mobile_label">Mobile number</string>
     <string name="login_country_code" translatable="false">+91</string>
     <string name="login_mobile_accessible_label">%1$s, country code %2$s</string>
     <string name="login_mobile_placeholder" translatable="false">9876543210</string>
-    <string name="login_send_otp">Send OTP</string>
+    <string name="login_continue">Continue</string>
     <string name="login_mobile_required">Mobile number is required.</string>
     <string name="login_mobile_invalid">Enter a valid 10-digit Indian mobile number.</string>
     <string name="login_footer">&#169; %1$d %2$s</string>
