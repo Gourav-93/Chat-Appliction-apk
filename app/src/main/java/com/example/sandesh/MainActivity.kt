@@ -32,11 +32,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -49,7 +51,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.data.auth.SecureSessionStore
+import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.ui.auth.CardBackground
 import com.example.sandesh.ui.auth.DevelopmentOtpDialog
 import com.example.sandesh.ui.auth.LoginScreenLayout
@@ -64,6 +68,12 @@ import com.example.sandesh.ui.auth.SendOtpViewModel.Recovery
 import com.example.sandesh.ui.auth.SendOtpViewModel.Validation
 import com.example.sandesh.ui.auth.VerificationHeading
 import com.example.sandesh.ui.chats.ChatListScreen
+import com.example.sandesh.ui.chats.ChatScreen
+import com.example.sandesh.ui.chats.ChatViewModel
+import com.example.sandesh.ui.chats.observeParticipantActivity
+import com.example.sandesh.ui.chats.MessageHistoryGateway
+import com.example.sandesh.ui.chats.MessageSendGateway
+import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.ui.chats.NewChatScreen
 import com.example.sandesh.ui.chats.NewChatUiState
 import com.example.sandesh.ui.chats.NewChatViewModel
@@ -71,6 +81,7 @@ import com.example.sandesh.ui.theme.SandeshTheme
 
 class MainActivity : ComponentActivity() {
     private val sendOtp by lazy { localSendOtpViewModel() }
+    private var foreground by mutableStateOf(false)
     private val clockChanges = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             sendOtp?.checkSessionExpiration()
@@ -83,6 +94,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(statusBarStyle = defaultSystemBars, navigationBarStyle = defaultSystemBars)
         val otpFlow = sendOtp
         val newChatFlow = ViewModelProvider(this)[NewChatViewModel::class.java]
+        val chatFlow = ViewModelProvider(this)[ChatViewModel::class.java]
         setContent {
             SandeshTheme {
                 val snackbar = remember { SnackbarHostState() }
@@ -121,7 +133,9 @@ class MainActivity : ComponentActivity() {
                     snackbarHost = { SnackbarHost(snackbar) }
                 ) { innerPadding ->
                     if (otpFlow != null && state != null) {
-                        AuthenticationContent(innerPadding, otpFlow, newChatFlow, state)
+                        AuthenticationContent(
+                            innerPadding, otpFlow, newChatFlow, chatFlow, state, foreground
+                        )
                     } else {
                         MobileNumberScreen(contentPadding = innerPadding)
                     }
@@ -141,7 +155,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        foreground = true
+        sendOtp?.setChatForeground(true)
         sendOtp?.onForeground()
+    }
+
+    override fun onPause() {
+        foreground = false
+        sendOtp?.setChatForeground(false)
+        super.onPause()
     }
 
     override fun onStop() {
@@ -160,7 +182,9 @@ class MainActivity : ComponentActivity() {
                 SendOtpViewModel(
                     SendOtpClient(origin, allowDevelopmentOtp),
                     SecureSessionStore(applicationContext),
-                    origin
+                    origin,
+                    allowDevelopmentOtp,
+                    OfflineChatCache(applicationContext),
                 )
             }
         }
@@ -173,10 +197,15 @@ private fun AuthenticationContent(
     padding: PaddingValues,
     sendOtp: SendOtpViewModel,
     newChat: NewChatViewModel,
-    state: AuthenticationState
+    chat: ChatViewModel,
+    state: AuthenticationState,
+    foreground: Boolean
 ) {
     LaunchedEffect(state) {
-        if (state !is AuthenticationState.Authenticated) newChat.clearSession()
+        if (state !is AuthenticationState.Authenticated) {
+            newChat.clearSession()
+            chat.clearSession()
+        }
     }
 
     when (state) {
@@ -209,6 +238,30 @@ private fun AuthenticationContent(
                 mutableStateOf<Int?>(null)
             }
             val newChatState = newChat.state
+            val signalRState by sendOtp.signalRState.collectAsState()
+            val contentRevision by sendOtp.contentRevision.collectAsState()
+            val activity by sendOtp.chatActivity.collectAsState()
+            val dashboardStateHolder = rememberSaveableStateHolder()
+            val historyGateway = remember(sendOtp) {
+                MessageHistoryGateway { session, conversationId, pageNumber, pageSize ->
+                    sendOtp.loadMessageHistory(
+                        session, conversationId, pageNumber, pageSize
+                    )
+                }
+            }
+
+            val sendGateway = remember(sendOtp) {
+                MessageSendGateway { session, conversationId, text, operationId ->
+                    sendOtp.sendTextMessage(session, conversationId, text, operationId)
+                }
+            }
+            LaunchedEffect(state.session, signalRState) {
+                chat.bindSession(state.session)
+                chat.onConnectionStateChanged(signalRState)
+            }
+            LaunchedEffect(state.session, contentRevision) {
+                chat.observeContentRevision(state.session, contentRevision)
+            }
 
             LaunchedEffect(
                 state.session.userId,
@@ -216,10 +269,27 @@ private fun AuthenticationContent(
                 newChatState,
             ) {
                 newChat.bind(state.session)
+                chat.bindSession(state.session)
                 when (val currentNewChatState = newChat.state) {
                     is NewChatUiState.ConversationCreated -> {
-                        highlightedConversationId =
-                            currentNewChatState.conversationId
+                        highlightedConversationId = currentNewChatState.conversationId
+                        val user = currentNewChatState.user
+                        chat.openConversation(
+                            state.session,
+                            ConversationSummary(
+                                conversationId = currentNewChatState.conversationId,
+                                otherUserId = user.id,
+                                otherUserName = user.userName,
+                                otherUserMobileNumber = user.mobileNumber,
+                                lastMessage = null,
+                                lastMessageAt = null,
+                                lastMessageSenderId = null,
+                                unreadCount = 0,
+                                isLocked = currentNewChatState.isLocked,
+                                isArchived = currentNewChatState.isArchived,
+                            ),
+                            historyGateway,
+                        )
                         newChat.consumeConversationCreated()
                         showNewChat = false
                         dashboardRefresh++
@@ -245,32 +315,72 @@ private fun AuthenticationContent(
             }
             val sessionNotice = if (status != null) stringResource(status) else null
 
-            if (showNewChat) {
-                BackHandler { closeNewChat() }
-                NewChatScreen(
-                    contentPadding = padding,
-                    session = state.session,
-                    viewModel = newChat,
-                    onBack = closeNewChat,
-                )
-            } else {
-                ChatListScreen(
-                    contentPadding = padding,
-                    session = state.session,
-                    onLogout = { showLogoutConfirmation = true },
-                    onUnauthorized = {
-                        sendOtp.onConversationUnauthorized(state.session)
-                    },
-                    onNewChat = {
-                        if (!showNewChat) showNewChat = true
-                    },
-                    refreshKey = dashboardRefresh,
-                    highlightedConversationId = highlightedConversationId,
-                    sessionNotice = sessionNotice
-                )
+            val selectedChat = chat.selection
+            when {
+                selectedChat != null -> {
+                    BackHandler { chat.closeConversation() }
+                    val participantActivity = observeParticipantActivity(
+                        sendOtp, state.session, chat, selectedChat, activity,
+                        signalRState == SessionSignalRConnectionState.Connected, foreground,
+                    )
+                    ChatScreen(
+                        contentPadding = padding,
+                        session = state.session,
+                        selection = selectedChat,
+                        history = chat.history,
+                        composer = chat.composer,
+                        participantActivity = participantActivity,
+                        receipts = activity.receipts,
+                        connected = signalRState == SessionSignalRConnectionState.Connected,
+                        onDraftChange = chat::updateDraft,
+                        onSend = { chat.sendMessage(sendGateway) },
+                        onDiscardDraft = chat::discardDraft,
+                        onBack = chat::closeConversation,
+                        onRetry = chat::retry,
+                        onLoadOlder = chat::loadOlder,
+                    )
+                }
+                showNewChat -> {
+                    BackHandler { closeNewChat() }
+                    NewChatScreen(
+                        contentPadding = padding,
+                        session = state.session,
+                        viewModel = newChat,
+                        onBack = closeNewChat,
+                    )
+                }
+                else -> dashboardStateHolder.SaveableStateProvider(
+                    key = "dashboard-${state.session.userId}"
+                ) {
+                    ChatListScreen(
+                        contentPadding = padding,
+                        session = state.session,
+                        onLogout = { showLogoutConfirmation = true },
+                        onUnauthorized = {
+                            sendOtp.onConversationUnauthorized(state.session)
+                        },
+                        onNewChat = {
+                            if (!showNewChat) showNewChat = true
+                        },
+                        onConversationSelected = { conversation ->
+                            if (chat.selection == null) {
+                                chat.openConversation(
+                                    state.session, conversation, historyGateway
+                                )
+                            }
+                        },
+                        refreshKey = dashboardRefresh,
+                        liveRevision = contentRevision.version,
+                        sensitiveRevision = contentRevision.sensitiveVersion,
+                        loadConversations = sendOtp::loadConversations,
+                        highlightedConversationId = highlightedConversationId,
+                        sessionNotice = sessionNotice,
+                        signalRState = signalRState,
+                    )
+                }
             }
 
-            if (showLogoutConfirmation && !showNewChat) {
+            if (showLogoutConfirmation && !showNewChat && selectedChat == null) {
                 LogoutConfirmationDialog(
                     onCancel = { showLogoutConfirmation = false },
                     onConfirm = {
