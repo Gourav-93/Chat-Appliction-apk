@@ -1,5 +1,9 @@
 package com.example.sandesh.data.messages
 
+import com.example.sandesh.model.Attachment
+import com.example.sandesh.model.SharedLocation
+
+
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -7,6 +11,7 @@ import android.util.AtomicFile
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
+import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -151,6 +156,74 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         access(ticket) { dir -> atomic(dir, "history-$conversationId").delete(); Unit }
     }
 
+    suspend fun updateEditedMessage(ticket: Ticket, edited: ChatMessage) {
+        access(ticket) { dir ->
+            val name = "history-${edited.conversationId}"
+            if (!knownNormalConversation(dir, ticket, edited.conversationId)) return@access null
+            val snapshot = readObject(dir, ticket, name) ?: return@access null
+            val messages = decodeMessages(snapshot.getJSONArray("messages"), edited.conversationId, ticket.session.userId)
+                .map { message ->
+                    when {
+                        message.id == edited.id && !message.isDeletedForEveryone -> edited
+                        message.replyToMessageId == edited.id -> message.copy(
+                            replyPreview = ReplyPreview(
+                                senderId = edited.senderId,
+                                senderName = edited.senderName,
+                                text = edited.text.take(120).let { if (edited.text.length > 120) "$it…" else it },
+                                sentAt = edited.sentAt,
+                            ),
+                        )
+                        else -> message
+                    }
+                }
+            writeHistorySnapshot(dir, ticket, name, snapshot.optInt("page", 1), messages)
+            Unit
+        }
+    }
+
+    suspend fun applyMessageDeletion(
+        ticket: Ticket,
+        conversationId: Int,
+        messageId: Int,
+        forEveryone: Boolean,
+    ) {
+        access(ticket) { dir ->
+            val name = "history-$conversationId"
+            if (!knownNormalConversation(dir, ticket, conversationId)) return@access null
+            val snapshot = readObject(dir, ticket, name) ?: return@access null
+            val messages = decodeMessages(snapshot.getJSONArray("messages"), conversationId, ticket.session.userId)
+                .mapNotNull { message ->
+                    when {
+                        message.id == messageId && !forEveryone -> null
+                        message.id == messageId -> message.copy(
+                            text = "", type = 0, isDeletedForEveryone = true, editedAt = null,
+                            replyToMessageId = null, replyPreview = null, attachments = emptyList(), location = null,
+                        )
+                        message.replyToMessageId == messageId -> message.copy(
+                            replyPreview = ReplyPreview(
+                                text = if (forEveryone) "This message was deleted" else "Message unavailable",
+                            ),
+                        )
+                        else -> message
+                    }
+                }
+            writeHistorySnapshot(dir, ticket, name, snapshot.optInt("page", 1), messages)
+            Unit
+        }
+    }
+
+    private fun writeHistorySnapshot(
+        dir: File,
+        ticket: Ticket,
+        name: String,
+        page: Int,
+        messages: List<ChatMessage>,
+    ) {
+        val values = JSONArray()
+        messages.takeLast(MaxMessages).forEach { values.put(encodeMessage(it)) }
+        write(dir, ticket, name, JSONObject().put("page", page.coerceIn(1, MaxPages)).put("messages", values).toString())
+    }
+
     private suspend fun <T> access(ticket: Ticket, block: (File) -> T?): T? = withContext(Dispatchers.IO) {
         synchronized(diskLock) {
             if (!isCurrent(ticket) || !purgeIfRequired() || !isCurrent(ticket)) return@synchronized null
@@ -285,14 +358,45 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         .put("id", m.id).put("conversation", m.conversationId).put("sender", m.senderId).put("name", m.senderName)
         .put("receiver", m.receiverId).put("text", m.text).put("sent", m.sentAt).put("type", m.type)
         .put("deleted", m.isDeletedForEveryone).put("delivered", m.deliveredAt ?: JSONObject.NULL)
-        .put("read", m.readAt ?: JSONObject.NULL)
+        .put("read", m.readAt ?: JSONObject.NULL).put("edited", m.editedAt ?: JSONObject.NULL)
+        .put("replyId", m.replyToMessageId ?: JSONObject.NULL)
+        .put("reply", m.replyPreview?.let(::encodeReplyPreview) ?: JSONObject.NULL)
+        .put("attachments", JSONArray().apply { if (!m.isDeletedForEveryone) m.attachments.forEach { a ->
+            put(JSONObject().put("id", a.id).put("name", a.fileName).put("mime", a.contentType)
+                .put("size", a.fileSize).put("available", a.isAvailable ?: JSONObject.NULL))
+        } })
+        .put("location", m.location?.takeUnless { m.isDeletedForEveryone }?.let {
+            JSONObject().put("lat", it.latitude).put("lon", it.longitude)
+        } ?: JSONObject.NULL)
+
+    private fun encodeReplyPreview(preview: ReplyPreview) = JSONObject()
+        .put("sender", preview.senderId ?: JSONObject.NULL)
+        .put("name", preview.senderName ?: JSONObject.NULL)
+        .put("text", preview.text)
+        .put("kind", preview.kind ?: JSONObject.NULL)
+        .put("sent", preview.sentAt ?: JSONObject.NULL)
 
     private fun decodeMessages(array: JSONArray, conversationId: Int, userId: String): List<ChatMessage> =
         (0 until array.length()).map { index ->
             val m = array.getJSONObject(index)
             ChatMessage(m.getInt("id"), m.getInt("conversation"), m.getString("sender"), m.getString("name"),
                 m.getString("receiver"), m.getString("text"), m.getString("sent"), m.getInt("type"),
-                m.getBoolean("deleted"), m.stringOrNull("delivered"), m.stringOrNull("read"))
+                m.getBoolean("deleted"), m.stringOrNull("delivered"), m.stringOrNull("read"),
+                m.stringOrNull("edited"), m.optInt("replyId").takeIf { it > 0 },
+                m.optJSONObject("reply")?.let { preview ->
+                    ReplyPreview(preview.stringOrNull("sender"), preview.stringOrNull("name"),
+                        preview.optString("text"), preview.stringOrNull("kind"), preview.stringOrNull("sent"))
+                },
+                attachments = if (m.getBoolean("deleted")) emptyList() else m.optJSONArray("attachments")?.let { items ->
+                    (0 until items.length()).mapNotNull { i -> items.optJSONObject(i)?.let { a ->
+                        Attachment(a.optString("id"), a.optString("name"), a.optString("mime"), a.optLong("size"),
+                            if (a.isNull("available")) null else a.optBoolean("available"))
+                            .takeIf { com.example.sandesh.model.validAttachmentId(it.id) && it.fileSize > 0 }
+                    } }
+                }.orEmpty(),
+                location = if (m.getBoolean("deleted")) null else m.optJSONObject("location")?.let {
+                    SharedLocation(it.optDouble("lat"), it.optDouble("lon")).takeIf { point -> point.isValid() }
+                })
         }.filter { it.id > 0 && it.conversationId == conversationId && belongsTo(it, userId) }
             .distinctBy { it.id }.takeLast(MaxMessages)
 

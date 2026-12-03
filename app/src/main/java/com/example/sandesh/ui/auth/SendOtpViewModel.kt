@@ -3,6 +3,9 @@
  */
 package com.example.sandesh.ui.auth
 
+import com.example.sandesh.model.SharedLocation
+
+
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -19,6 +22,7 @@ import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.auth.SessionSignalRCoordinator
 import com.example.sandesh.data.auth.SessionSignalROwner
 import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.data.conversations.ConversationClient
 import com.example.sandesh.data.conversations.ConversationResult
@@ -766,13 +770,48 @@ internal class SendOtpViewModel(
         conversationId: Int,
         text: String,
         clientMessageId: UUID,
+        replyToMessageId: Int? = null,
+        attachmentIds: List<String> = emptyList(),
+        location: SharedLocation? = null,
     ): MessageSendResult {
         checkSessionExpiration()
         val current = authenticationState as? AuthenticationState.Authenticated
             ?: return MessageSendResult.Disconnected
         if (current.session !== expectedSession) return MessageSendResult.Disconnected
-        return signalRCoordinator.sendTextMessage(signalROwner(expectedSession), conversationId, text, clientMessageId)
+        return signalRCoordinator.sendTextMessage(
+            signalROwner(expectedSession), conversationId, text, clientMessageId, replyToMessageId, attachmentIds, location
+        )
     }
+
+    suspend fun editMessage(
+        expectedSession: SessionRecord, messageId: Int, text: String
+    ): MessageMutationResult {
+        val owner = currentActivityOwner(expectedSession) ?: return MessageMutationResult.Disconnected
+        val ticket = offlineCache?.ticket(expectedSession)
+        val result = signalRCoordinator.editMessage(owner, messageId, text)
+        if (result is MessageMutationResult.Edited && ticket != null) {
+            offlineCache.updateEditedMessage(ticket, result.message)
+        }
+        return result
+    }
+
+    suspend fun deleteMessage(
+        expectedSession: SessionRecord,
+        conversationId: Int,
+        messageId: Int,
+        forEveryone: Boolean,
+    ): MessageMutationResult {
+        val owner = currentActivityOwner(expectedSession) ?: return MessageMutationResult.Disconnected
+        val ticket = offlineCache?.ticket(expectedSession)
+        val result = signalRCoordinator.deleteMessage(owner, messageId, forEveryone)
+        if (result == MessageMutationResult.Deleted && ticket != null) {
+            offlineCache?.applyMessageDeletion(ticket, conversationId, messageId, forEveryone)
+        }
+        return result
+    }
+
+    internal fun canUseMedia(expectedSession: SessionRecord): Boolean =
+        currentActivityOwner(expectedSession) != null && signalRState.value == SessionSignalRConnectionState.Connected
 
     private fun currentActivityOwner(expectedSession: SessionRecord): SessionSignalROwner? {
         checkSessionExpiration()
