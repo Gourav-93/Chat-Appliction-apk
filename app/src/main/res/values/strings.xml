@@ -13,14 +13,14 @@
     <string name="login_footer">&#169; %1$d %2$s</string>
     <string name="login_sending_otp">Sending OTP&#8230;</string>
     <string name="login_verify_title">Verify your number</string>
-    <string name="login_verify_subtitle">Enter the 6-digit code for %1$s.</string>
+    <string name="login_verify_subtitle">Enter the 6-digit verification code</string>
     <string name="login_verification_code">Verification code</string>
-    <string name="login_verify_otp">Verify OTP</string>
+    <string name="login_verify_otp">Verify</string>
     <string name="login_change_number">Change Number</string>
     <string name="login_verifying_otp">Verifying&#8230;</string>
-    <string name="login_resend_otp">Resend OTP</string>
+    <string name="login_resend_otp">Resend code</string>
     <string name="login_resending_otp">Resending&#8230;</string>
-    <string name="login_resend_countdown">Resend in %1$ds</string>
+    <string name="login_resend_countdown">Resend code in %1$02d:%2$02d</string>
     <string name="login_otp_resent">New OTP requested.</string>
     <string name="login_otp_verify_error">Unable to verify the OTP. Please try again.</string>
     <string name="login_otp_verify_server_error">The server could not verify the OTP right now. Please try again later.</string>
@@ -50,6 +50,7 @@
     <string name="login_logout_unauthorized">Logged out on this device. The server no longer accepts the previous session.</string>
     <string name="login_logout_unconfirmed">Logged out on this device. Server logout could not be confirmed.</string>
     <string name="login_profile_required_title">Set up your profile</string>
+    <string name="login_profile_name_label">Enter your name</string>
     <string name="login_profile_display_name">Display name</string>
     <string name="login_profile_continue">Continue</string>
     <string name="login_profile_submitting">Creating profile&#8230;</string>
