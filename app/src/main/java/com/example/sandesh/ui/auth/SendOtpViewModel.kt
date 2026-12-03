@@ -14,6 +14,19 @@ import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore
 import com.example.sandesh.data.auth.SecureSessionStore.Result as StorageResult
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.auth.SessionRevalidation
+import com.example.sandesh.data.auth.SessionSignalRConnectionState
+import com.example.sandesh.data.auth.SessionSignalRCoordinator
+import com.example.sandesh.data.auth.SessionSignalROwner
+import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.OfflineChatCache
+import com.example.sandesh.data.conversations.ConversationClient
+import com.example.sandesh.data.conversations.ConversationResult
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
+import com.example.sandesh.data.messages.MessageSendResult
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -28,7 +41,9 @@ private const val ValidationIntervalMillis = 30_000L
 internal class SendOtpViewModel(
     private val client: SendOtpClient,
     private val sessionStore: SecureSessionStore,
-    private val backendOrigin: String
+    private val backendOrigin: String,
+    private val allowLocalDebugHttp: Boolean = false,
+    private val offlineCache: OfflineChatCache? = null,
 ) : ViewModel() {
     private enum class Request(val canCreateSession: Boolean = false) {
         Send, Verify(true), Resend, Confirm(true), CompleteProfile(true)
@@ -69,9 +84,11 @@ internal class SendOtpViewModel(
     private class InvalidationIntent(
         val coordinatorGeneration: Long,
         var storageGeneration: Long,
-        var accessToken: String?
+        var accessToken: String?,
+        val sessionReplaced: Boolean
     ) {
         val manual = accessToken != null
+        var restorationBlocked = false
         var localResult: SecureSessionStore.Invalidation? = null
         var serverLogout = ServerLogout.Unconfirmed
     }
@@ -85,6 +102,34 @@ internal class SendOtpViewModel(
     private var validationJob: Job? = null
     private var lastValidationAt: Long? = null
     private var expiryJob: Job? = null
+
+    private val signalRCoordinator = SessionSignalRCoordinator(
+        revalidate = { token ->
+            when (client.validateSession(token)) {
+                SessionValidationResult.Active -> SessionRevalidation.Active
+                SessionRequestFailure.Unauthorized -> SessionRevalidation.Unauthorized
+                SessionRequestFailure.InvalidBearerToken -> SessionRevalidation.InvalidBearer
+                SessionRequestFailure.ConnectionFailure,
+                SessionRequestFailure.Timeout,
+                is SessionRequestFailure.ServerFailure,
+                is SessionRequestFailure.UnexpectedResponse,
+                SessionValidationResult.MalformedResponse -> SessionRevalidation.TemporaryFailure
+            }
+        },
+        onSessionReplaced = { owner ->
+            viewModelScope.launch { handleSignalRSessionReplaced(owner) }
+        },
+        onAuthenticationFailure = { owner ->
+            viewModelScope.launch { handleSignalRAuthenticationFailure(owner) }
+        }
+    )
+
+    val signalRState = signalRCoordinator.state
+    val contentRevision = signalRCoordinator.contentRevision
+    val chatActivity = signalRCoordinator.activity
+    private var chatForeground = false
+
+    fun setChatForeground(value: Boolean) { chatForeground = value }
 
     private var activeRequest by mutableStateOf<Request?>(null)
     private var requestJob: Job? = null
@@ -130,6 +175,24 @@ internal class SendOtpViewModel(
     private var developmentOtpTimeout: Job? = null
 
     init {
+        viewModelScope.launch {
+            contentRevision.collect { revision ->
+                if (offlineCache?.observeSensitiveRevision(revision.sensitiveVersion) == true) {
+                    offlineCache.flushInvalidation()
+                }
+            }
+        }
+        // A restored offline session may not have a SignalR owner yet. Also recover after
+        // the coordinator's bounded retry schedule ends, without forcing a new OTP login.
+        viewModelScope.launch {
+            while (true) {
+                delay(ValidationIntervalMillis)
+                if (chatForeground && signalRState.value == SessionSignalRConnectionState.Disconnected) {
+                    val current = authenticationState as? AuthenticationState.Authenticated ?: continue
+                    validateSession(current, force = true)
+                }
+            }
+        }
         restoreSession()
     }
 
@@ -411,7 +474,7 @@ internal class SendOtpViewModel(
 
     private fun sameSession(first: SessionRecord, second: SessionRecord): Boolean =
         first.token == second.token && first.userId == second.userId && first.userName == second.userName &&
-            first.mobileNumber == second.mobileNumber && first.expiresAtMillis == second.expiresAtMillis
+                first.mobileNumber == second.mobileNumber && first.expiresAtMillis == second.expiresAtMillis
 
     private fun restoreSession() {
         val generation = ++sessionGeneration
@@ -429,8 +492,10 @@ internal class SendOtpViewModel(
                     val session = result.value
                     publishSession(session, elapsedDeadline(session), Validation.Pending, storageGeneration)
                 }
-                StorageResult.NoStoredSession, StorageResult.RestorationBlocked, StorageResult.OriginMismatch ->
+                StorageResult.NoStoredSession, StorageResult.RestorationBlocked, StorageResult.OriginMismatch -> {
+                    retireOfflineCache()
                     authenticationState = AuthenticationState.Unauthenticated()
+                }
                 StorageResult.CorruptedRecord, StorageResult.KeyUnavailable, StorageResult.UnsupportedFormat,
                 StorageResult.InvalidSession ->
                     authenticationState = AuthenticationState.StorageRecovery(Recovery.Unusable)
@@ -475,21 +540,49 @@ internal class SendOtpViewModel(
         }
 
         val state = AuthenticationState.Authenticated(session, deadline, validation, storageGeneration)
+        offlineCache?.bind(session, contentRevision.value.sensitiveVersion)
         authenticationState = state
         lastValidationAt = if (validation == Validation.Confirmed) SystemClock.elapsedRealtime() else null
         scheduleExpiry(state)
-        if (validation == Validation.Pending) validateSession(state)
+        if (validation == Validation.Pending) {
+            validateSession(state)
+        } else {
+            signalRCoordinator.bind(signalROwner(session))
+        }
     }
 
     // Match the client's header safety check before granting local access to a restored token.
     private fun hasUsableBearer(session: SessionRecord): Boolean =
         session.token.isNotEmpty() && session.token.all { it in '!'..'~' }
 
+    private fun signalROwner(session: SessionRecord) = SessionSignalROwner(
+        userId = session.userId,
+        accessToken = session.token,
+        backendOrigin = session.backendOrigin,
+        allowLocalDebugHttp = allowLocalDebugHttp
+    )
+
+    private fun handleSignalRSessionReplaced(expectedOwner: SessionSignalROwner) {
+        val current = authenticationState as? AuthenticationState.Authenticated ?: return
+        if (!signalROwner(current.session).matches(expectedOwner)) return
+        invalidateSession(
+            storageGeneration = current.storageGeneration,
+            sessionReplaced = true
+        )
+    }
+
+    private fun handleSignalRAuthenticationFailure(expectedOwner: SessionSignalROwner) {
+        val current = authenticationState as? AuthenticationState.Authenticated ?: return
+        if (!signalROwner(current.session).matches(expectedOwner)) return
+        invalidateSession(storageGeneration = current.storageGeneration)
+    }
+
     fun onForeground() {
         dismissExpiredDevelopmentOtp()
         checkSessionExpiration()
         val current = authenticationState as? AuthenticationState.Authenticated ?: return
-        validateSession(current)
+        val signalRDisconnected = signalRState.value == SessionSignalRConnectionState.Disconnected
+        validateSession(current, force = current.validation == Validation.Confirmed && signalRDisconnected)
     }
 
     fun checkSessionExpiration() {
@@ -530,10 +623,10 @@ internal class SendOtpViewModel(
         session.expiresAtMillis - System.currentTimeMillis(), deadline - SystemClock.elapsedRealtime()
     )
 
-    private fun validateSession(state: AuthenticationState.Authenticated) {
+    private fun validateSession(state: AuthenticationState.Authenticated, force: Boolean = false) {
         if (validationJob?.isActive == true) return
         val now = SystemClock.elapsedRealtime()
-        if (lastValidationAt?.let { now - it < ValidationIntervalMillis } == true) return
+        if (!force && lastValidationAt?.let { now - it < ValidationIntervalMillis } == true) return
         lastValidationAt = now
         val generation = sessionGeneration
         val session = state.session
@@ -551,10 +644,12 @@ internal class SendOtpViewModel(
                     stopSessionWork()
                     authenticationState = AuthenticationState.StorageRecovery(Recovery.Unusable)
                 }
-                SessionValidationResult.Active -> authenticationState =
-                    AuthenticationState.Authenticated(
+                SessionValidationResult.Active -> {
+                    authenticationState = AuthenticationState.Authenticated(
                         session, current.elapsedDeadline, Validation.Confirmed, current.storageGeneration
                     )
+                    signalRCoordinator.bind(signalROwner(session))
+                }
                 SessionRequestFailure.ConnectionFailure, SessionRequestFailure.Timeout,
                 is SessionRequestFailure.ServerFailure, is SessionRequestFailure.UnexpectedResponse,
                 SessionValidationResult.MalformedResponse -> authenticationState =
@@ -566,12 +661,142 @@ internal class SendOtpViewModel(
     }
 
     private fun stopSessionWork(): Long {
+        retireOfflineCache()
         val generation = ++sessionGeneration
         validationJob?.cancel()
         validationJob = null
         expiryJob?.cancel()
         expiryJob = null
+        signalRCoordinator.stop()
         return generation
+    }
+
+    private fun retireOfflineCache() {
+        offlineCache?.retire()
+        viewModelScope.launch { offlineCache?.flushInvalidation() }
+    }
+
+    private fun invalidateOfflineContents() {
+        offlineCache?.invalidateContents()
+        viewModelScope.launch { offlineCache?.flushInvalidation() }
+    }
+
+    private fun ownsOfflineRequest(session: SessionRecord, revision: Long): Boolean {
+        val current = authenticationState as? AuthenticationState.Authenticated ?: return false
+        return current.session === session && remainingMillis(session, current.elapsedDeadline) > 0L &&
+            contentRevision.value.sensitiveVersion == revision
+    }
+
+    suspend fun loadConversations(expectedSession: SessionRecord, page: Int): ConversationResult {
+        checkSessionExpiration()
+        val revision = contentRevision.value.sensitiveVersion
+        if (!ownsOfflineRequest(expectedSession, revision)) return ConversationResult.Unauthorized
+        val cache = offlineCache
+        cache?.observeSensitiveRevision(revision)
+        val ticket = cache?.ticket(expectedSession)
+        val result = ConversationClient.getConversations(expectedSession, page)
+        currentCoroutineContext().ensureActive()
+        if (!ownsOfflineRequest(expectedSession, revision)) {
+            return ConversationResult.Failure("Chat access changed. Please refresh.")
+        }
+        val response = when (result) {
+            is ConversationResult.Success -> {
+                if (cache != null && ticket != null) cache.saveConversations(ticket, page, result.conversations)
+                result
+            }
+            ConversationResult.Unauthorized -> {
+                invalidateOfflineContents()
+                result
+            }
+            is ConversationResult.Failure -> {
+                if (result.accessDenied) invalidateOfflineContents()
+                if (result.allowCached && cache != null && ticket != null) {
+                    cache.readConversations(ticket, page)?.let { ConversationResult.Success(it, fromCache = true) } ?: result
+                } else result
+            }
+        }
+        return if (ownsOfflineRequest(expectedSession, revision)) response
+            else ConversationResult.Failure("Chat access changed. Please refresh.")
+    }
+
+    suspend fun loadMessageHistory(
+        expectedSession: SessionRecord,
+        conversationId: Int,
+        pageNumber: Int,
+        pageSize: Int
+    ): MessageHistoryResult {
+        checkSessionExpiration()
+        val revision = contentRevision.value.sensitiveVersion
+        if (!ownsOfflineRequest(expectedSession, revision)) return MessageHistoryResult.Disconnected
+        val cache = offlineCache
+        cache?.observeSensitiveRevision(revision)
+        val ticket = cache?.ticket(expectedSession)
+        val result = signalRCoordinator.requestMessages(
+            signalROwner(expectedSession), conversationId, pageNumber, pageSize
+        )
+        currentCoroutineContext().ensureActive()
+        if (!ownsOfflineRequest(expectedSession, revision)) return MessageHistoryResult.Disconnected
+        val response = when (result) {
+            is MessageHistoryResult.Success -> {
+                if (cache != null && ticket != null) cache.saveHistory(ticket, conversationId, pageNumber, result.messages)
+                result
+            }
+            MessageHistoryResult.Restricted -> {
+                // Do not keep dashboard previews or history after access is denied.
+                invalidateOfflineContents()
+                result
+            }
+            MessageHistoryResult.Disconnected -> {
+                if (pageNumber == 1 && cache != null && ticket != null) {
+                    cache.readHistory(ticket, conversationId)?.let { MessageHistoryResult.Cached(it) } ?: result
+                } else result
+            }
+            is MessageHistoryResult.Failure -> {
+                if (result.allowCached && pageNumber == 1 && cache != null && ticket != null) {
+                    cache.readHistory(ticket, conversationId)?.let { MessageHistoryResult.Cached(it) } ?: result
+                } else result
+            }
+            else -> result
+        }
+        return if (ownsOfflineRequest(expectedSession, revision)) response else MessageHistoryResult.Disconnected
+    }
+
+    suspend fun sendTextMessage(
+        expectedSession: SessionRecord,
+        conversationId: Int,
+        text: String,
+        clientMessageId: UUID,
+    ): MessageSendResult {
+        checkSessionExpiration()
+        val current = authenticationState as? AuthenticationState.Authenticated
+            ?: return MessageSendResult.Disconnected
+        if (current.session !== expectedSession) return MessageSendResult.Disconnected
+        return signalRCoordinator.sendTextMessage(signalROwner(expectedSession), conversationId, text, clientMessageId)
+    }
+
+    private fun currentActivityOwner(expectedSession: SessionRecord): SessionSignalROwner? {
+        checkSessionExpiration()
+        val current = authenticationState as? AuthenticationState.Authenticated ?: return null
+        if (current.session !== expectedSession) return null
+        return signalROwner(expectedSession)
+    }
+
+    suspend fun markConversationRead(session: SessionRecord, id: Int): Boolean {
+        if (!chatForeground) return false
+        val owner = currentActivityOwner(session) ?: return false
+        return signalRCoordinator.markRead(owner, id)
+    }
+
+    suspend fun sendTyping(session: SessionRecord, id: Int, typing: Boolean): Boolean {
+        if (typing && !chatForeground) return false
+        val owner = currentActivityOwner(session) ?: return false
+        return signalRCoordinator.setTyping(owner, id, typing)
+    }
+
+    suspend fun getParticipantPresence(session: SessionRecord, userId: String): com.example.sandesh.model.UserPresencePayload? {
+        if (!chatForeground) return null
+        val owner = currentActivityOwner(session) ?: return null
+        return signalRCoordinator.getPresence(owner, userId)
     }
 
     fun onConversationUnauthorized(
@@ -596,9 +821,12 @@ internal class SendOtpViewModel(
         accessToken: String? = null,
         storageGeneration: Long =
             (authenticationState as? AuthenticationState.Authenticated)?.storageGeneration
-                ?: sessionStore.currentGeneration()
+                ?: sessionStore.currentGeneration(),
+        sessionReplaced: Boolean = false
     ) {
-        val intent = InvalidationIntent(stopSessionWork(), storageGeneration, accessToken)
+        val intent = InvalidationIntent(
+            stopSessionWork(), storageGeneration, accessToken, sessionReplaced
+        )
         invalidationIntent = intent
         // Fence OTP work before the cookie reset waits for the client's request lock.
         requestGeneration++
@@ -615,6 +843,26 @@ internal class SendOtpViewModel(
         authenticationState = if (intent.manual) AuthenticationState.LoggingOut else AuthenticationState.Invalidating
         viewModelScope.launch {
             try {
+                if (intent.sessionReplaced && !intent.restorationBlocked) {
+                    when (val blocked = sessionStore.blockRestorationForReplacement(
+                        backendOrigin, intent.storageGeneration
+                    )) {
+                        is StorageResult.Success -> {
+                            intent.storageGeneration = blocked.value
+                            intent.restorationBlocked = true
+                        }
+                        StorageResult.InvalidationFailed -> {
+                            // The store advances its generation before attempting the durable marker.
+                            intent.storageGeneration = sessionStore.currentGeneration()
+                            authenticationState = AuthenticationState.StorageRecovery(Recovery.Invalidate)
+                            return@launch
+                        }
+                        else -> {
+                            authenticationState = AuthenticationState.StorageRecovery(Recovery.Invalidate)
+                            return@launch
+                        }
+                    }
+                }
                 val local = intent.localResult ?: clearLocalSession(intent)
                 if (!ownsInvalidation(intent)) return@launch
                 if (local == null) {
@@ -685,6 +933,11 @@ internal class SendOtpViewModel(
 
     private fun ownsInvalidation(intent: InvalidationIntent): Boolean =
         invalidationIntent === intent && sessionGeneration == intent.coordinatorGeneration
+
+    override fun onCleared() {
+        signalRCoordinator.shutdown()
+        super.onCleared()
+    }
 
     fun dismissDevelopmentOtp() {
         developmentOtpTimeout?.cancel()

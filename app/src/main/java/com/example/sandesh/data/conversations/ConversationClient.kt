@@ -16,13 +16,16 @@ import java.net.URL
 internal sealed interface ConversationResult {
 
     data class Success(
-        val conversations: List<ConversationSummary>
+        val conversations: List<ConversationSummary>,
+        val fromCache: Boolean = false,
     ) : ConversationResult
 
     data object Unauthorized : ConversationResult
 
     data class Failure(
-        val message: String
+        val message: String,
+        val allowCached: Boolean = false,
+        val accessDenied: Boolean = false,
     ) : ConversationResult
 }
 
@@ -152,7 +155,7 @@ internal object ConversationClient {
                     401 -> ConversationResult.Unauthorized
 
                     403 -> ConversationResult.Failure(
-                        "You do not have access to these chats."
+                        "You do not have access to these chats.", accessDenied = true
                     )
 
                     429 -> ConversationResult.Failure(
@@ -160,7 +163,7 @@ internal object ConversationClient {
                     )
 
                     else -> ConversationResult.Failure(
-                        "Unable to load conversations. HTTP $status"
+                        "Unable to load conversations. HTTP $status", allowCached = status in 500..599
                     )
                 }
 
@@ -173,7 +176,7 @@ internal object ConversationClient {
 
             ConversationResult.Failure(
                 "Cannot connect to the server. " +
-                        "Check your backend and USB connection."
+                        "Check your backend and USB connection.", allowCached = true
             )
 
         } catch (exception: JSONException) {
@@ -211,12 +214,17 @@ internal object ConversationClient {
 
                 when (val status = connection.responseCode) {
                     HttpURLConnection.HTTP_OK -> {
-                        val conversationId = JSONObject(
+                        val response = JSONObject(
                             connection.inputStream.bufferedReader(Charsets.UTF_8)
                                 .use { it.readText() },
-                        ).optInt("conversationId", 0)
+                        )
+                        val conversationId = response.optInt("conversationId", 0)
                         if (conversationId > 0) {
-                            ConversationCreationResult.Success(conversationId)
+                            ConversationCreationResult.Success(
+                                conversationId = conversationId,
+                                isLocked = response.optBoolean("isLocked", false),
+                                isArchived = response.optBoolean("isArchived", false),
+                            )
                         } else {
                             ConversationCreationResult.Failure(
                                 "Invalid conversation response from server.",
@@ -317,7 +325,11 @@ internal object ConversationClient {
 }
 
 internal sealed interface ConversationCreationResult {
-    data class Success(val conversationId: Int) : ConversationCreationResult
+    data class Success(
+        val conversationId: Int,
+        val isLocked: Boolean = false,
+        val isArchived: Boolean = false,
+    ) : ConversationCreationResult
     data object Unauthorized : ConversationCreationResult
     data class InvalidRequest(val message: String) : ConversationCreationResult
     data class Failure(
