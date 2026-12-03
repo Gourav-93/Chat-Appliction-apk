@@ -1,6 +1,11 @@
 package com.example.sandesh.ui.chats
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import com.example.sandesh.model.contactDisplayName
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +25,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -36,9 +43,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
@@ -58,6 +67,7 @@ import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,17 +77,47 @@ internal fun ChatScreen(
     selection: ChatSelection,
     history: ChatHistoryState,
     composer: ComposerState,
+    actions: MessageActionState,
     participantActivity: ParticipantActivity,
     receipts: Map<Int, MessageReceipt>,
     connected: Boolean,
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onDiscardDraft: () -> Unit,
+    onSelectMessage: (ChatMessage) -> Unit,
+    onDismissActions: () -> Unit,
+    onReply: (ChatMessage) -> Unit,
+    onCancelReply: () -> Unit,
+    onEdit: (ChatMessage) -> Unit,
+    onCancelEdit: () -> Unit,
+    onMessageInfo: (ChatMessage) -> Unit,
+    onRequestDelete: (ChatMessage, Boolean) -> Unit,
+    onCancelDelete: () -> Unit,
+    onConfirmDelete: () -> Unit,
     onBack: () -> Unit,
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
+    mediaAuthorized: () -> Boolean,
+    onAttachment: (com.example.sandesh.model.Attachment) -> Unit,
+    onRemoveAttachment: (String) -> Unit,
+    onLocation: (com.example.sandesh.model.SharedLocation?) -> Unit,
+    contactAlias: String? = null,
+    onSaveContactAlias: (String) -> Boolean = { false },
 ) {
+    val canShowContactInfo = !history.restricted && !selection.isLocked && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
+    var showContactInfo by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
+    var showChatMenu by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
+    val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
+    if (showContactInfo && canShowContactInfo) {
+        ContactInfoDialog(selection, contactAlias, onSaveContactAlias, onDismiss = { showContactInfo = false })
+    }
+    var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val clipboard = remember(context) {
+        context.getSystemService(android.content.ClipboardManager::class.java)
+    }
     var initialScrollComplete by rememberSaveable(selection.conversationId) {
         mutableStateOf(false)
     }
@@ -90,12 +130,12 @@ internal fun ChatScreen(
                 it >= listState.layoutInfo.totalItemsCount - 3
             } ?: true
             val shouldScroll = !initialScrollComplete || (previousLastId != last.id &&
-                (nearBottom || last.senderId.equals(session.userId, ignoreCase = true)))
+                    (nearBottom || last.senderId.equals(session.userId, ignoreCase = true)))
             previousLastId = last.id
             if (shouldScroll) {
                 val prefixItems =
                     (if (history.hasMore || history.isLoadingOlder) 1 else 0) +
-                        (if (history.error != null) 1 else 0)
+                            (if (history.error != null) 1 else 0)
                 listState.scrollToItem(prefixItems + history.messages.lastIndex)
                 initialScrollComplete = true
             }
@@ -111,14 +151,12 @@ internal fun ChatScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ParticipantAvatar(selection.participantName)
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable(enabled = canShowContactInfo, onClickLabel = "Open contact info") { showContactInfo = true }) {
+                        ParticipantAvatar(displayName)
                         Column(modifier = Modifier.padding(start = 12.dp)) {
                             Text(
-                                text = selection.participantName.ifBlank {
-                                    selection.participantMobileNumber
-                                        ?: stringResource(R.string.chat_unknown_participant)
-                                },
+                                text = displayName,
                                 maxLines = 1,
                                 style = MaterialTheme.typography.titleMedium,
                             )
@@ -147,6 +185,14 @@ internal fun ChatScreen(
                         }
                     }
                 },
+                actions = {
+                    if (canShowContactInfo) Box {
+                        IconButton(onClick = { showChatMenu = true }, modifier = Modifier.semantics { contentDescription = "Chat options" }) { Text("⋮", style = MaterialTheme.typography.headlineSmall) }
+                        DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
+                            DropdownMenuItem(text = { Text("Contact info") }, onClick = { showChatMenu = false; showContactInfo = true })
+                        }
+                    }
+                },
                 navigationIcon = {
                     IconButton(
                         onClick = onBack,
@@ -161,14 +207,22 @@ internal fun ChatScreen(
         },
         bottomBar = {
             if (!history.restricted && !selection.isLocked) {
-                MessageComposer(
-                    state = composer,
-                    canSend = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.text.isNotBlank(),
-                    connected = connected,
-                    onValueChange = onDraftChange,
-                    onSend = onSend,
-                    onDiscardDraft = onDiscardDraft,
-                )
+                Column {
+                    MediaComposerTools(session, selection.conversationId, composer,
+                        enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
+                        busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = mediaAuthorized,
+                        onAttachment = onAttachment, onRemove = onRemoveAttachment, onLocation = onLocation)
+                    MessageComposer(
+                        state = composer,
+                        canSend = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && !mediaBusy && (composer.text.isNotBlank() || composer.attachments.isNotEmpty() || composer.location != null),
+                        connected = connected,
+                        onValueChange = onDraftChange,
+                        onSend = onSend,
+                        onDiscardDraft = onDiscardDraft,
+                        onCancelReply = onCancelReply,
+                        onCancelEdit = onCancelEdit,
+                    )
+                }
             }
         },
     ) { innerPadding ->
@@ -250,11 +304,48 @@ internal fun ChatScreen(
                                 message = message,
                                 receipt = receipts[message.id],
                                 outgoing = message.senderId.equals(currentUserId, ignoreCase = true),
+                                onLongClick = { if (!mediaBusy) onSelectMessage(message) },
+                                session = session, connected = connected, mediaAuthorized = mediaAuthorized,
+                                onReplyClick = message.replyToMessageId?.let { replyId ->
+                                    val targetIndex = history.messages.indexOfFirst { it.id == replyId }
+                                    if (targetIndex >= 0) ({
+                                        val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) +
+                                                (if (history.error != null) 1 else 0)
+                                        coroutineScope.launch { listState.animateScrollToItem(prefix + targetIndex) }
+                                    }) else null
+                                },
                             )
                         }
                     }
                 }
             }
+        }
+    }
+
+    actions.selected?.let { message ->
+        MessageActionsDialog(
+            message = message,
+            currentUserId = session.userId,
+            connected = connected,
+            onDismiss = onDismissActions,
+            onReply = { onReply(message) },
+            onCopy = {
+                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Message", message.text))
+                android.widget.Toast.makeText(context, "Message copied", android.widget.Toast.LENGTH_SHORT).show()
+                onDismissActions()
+            },
+            onEdit = { onEdit(message) },
+            onInfo = { onMessageInfo(message) },
+            onDeleteForMe = { onRequestDelete(message, false) },
+            onDeleteForEveryone = { onRequestDelete(message, true) },
+        )
+    }
+    actions.deleteConfirmation?.let { confirmation ->
+        DeleteMessageDialog(confirmation, actions.busy, actions.error, onCancelDelete, onConfirmDelete)
+    }
+    actions.infoMessageId?.let { id ->
+        history.messages.firstOrNull { it.id == id }?.let { message ->
+            MessageInfoDialog(message, receipts[id], onDismissActions)
         }
     }
 }
@@ -300,7 +391,16 @@ private fun DateSeparator(label: String) {
 }
 
 @Composable
-private fun MessageBubble(message: ChatMessage, outgoing: Boolean, receipt: MessageReceipt?) {
+private fun MessageBubble(
+    message: ChatMessage,
+    outgoing: Boolean,
+    receipt: MessageReceipt?,
+    onLongClick: () -> Unit,
+    onReplyClick: (() -> Unit)?,
+    session: SessionRecord,
+    connected: Boolean,
+    mediaAuthorized: () -> Boolean,
+) {
     val displayText = when {
         message.isDeletedForEveryone -> stringResource(R.string.chat_message_deleted)
         message.text.isNotBlank() -> message.text
@@ -311,7 +411,12 @@ private fun MessageBubble(message: ChatMessage, outgoing: Boolean, receipt: Mess
         horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
     ) {
         Surface(
-            modifier = Modifier.widthIn(max = 320.dp),
+            modifier = Modifier
+                .widthIn(max = 320.dp)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = { if (!message.isDeletedForEveryone) onLongClick() },
+                ),
             shape = RoundedCornerShape(
                 topStart = 18.dp,
                 topEnd = 18.dp,
@@ -325,10 +430,33 @@ private fun MessageBubble(message: ChatMessage, outgoing: Boolean, receipt: Mess
             },
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                Text(
+                message.replyPreview?.takeIf { !message.isDeletedForEveryone }?.let { preview ->
+                    Surface(
+                        onClick = { onReplyClick?.invoke() },
+                        enabled = onReplyClick != null,
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    ) {
+                        Column(Modifier.padding(8.dp)) {
+                            preview.senderName?.let { Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary) }
+                            Text(
+                                preview.text.ifBlank { preview.kind ?: "Message unavailable" },
+                                maxLines = 2,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                MediaMessageContent(message, session, connected, mediaAuthorized)
+                if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
                     style = MaterialTheme.typography.bodyLarge,
                 )
+                if (!message.editedAt.isNullOrBlank() && !message.isDeletedForEveryone) {
+                    Text("Edited", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Spacer(Modifier.height(2.dp))
                 Row(modifier = Modifier.align(Alignment.End), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -347,7 +475,7 @@ private fun MessageBubble(message: ChatMessage, outgoing: Boolean, receipt: Mess
                         Text(
                             text = if (level == ReceiptLevel.Sent) "✓" else "✓✓",
                             color = if (level == ReceiptLevel.Read) Color(0xFF087BCD)
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.semantics { contentDescription = label },
                         )
@@ -366,14 +494,22 @@ private fun MessageComposer(
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     onDiscardDraft: () -> Unit,
+    onCancelReply: () -> Unit,
+    onCancelEdit: () -> Unit,
 ) {
+    var emojiVisible by remember { mutableStateOf(false) }
     Surface(tonalElevation = 3.dp) {
         Column {
+            if (state.editingMessageId != null) {
+                ComposerContextRow("Editing message", state.text.take(80), onCancelEdit)
+            } else state.replyPreview?.let { preview ->
+                ComposerContextRow("Replying to " + (preview.senderName ?: "message"), preview.text, onCancelReply)
+            }
             if (!connected) Text("Live connection unavailable", modifier = Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
             state.error?.let { Text(it, modifier = Modifier.padding(8.dp), color = MaterialTheme.colorScheme.error) }
             if (state.uncertain && !state.sending) {
                 Text("Message may already have been sent. Retry safely or discard this draft.", modifier = Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall)
-                androidx.compose.material3.TextButton(onClick = onDiscardDraft) { Text("Discard draft") }
+                TextButton(onClick = onDiscardDraft) { Text("Discard draft") }
             }
             Row(
                 modifier = Modifier
@@ -381,6 +517,11 @@ private fun MessageComposer(
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                IconButton(
+                    onClick = { emojiVisible = !emojiVisible },
+                    enabled = !state.sending,
+                    modifier = Modifier.semantics { contentDescription = "Choose emoji" },
+                ) { Text("☺", style = MaterialTheme.typography.titleLarge) }
                 OutlinedTextField(
                     value = state.text,
                     onValueChange = onValueChange,
@@ -403,8 +544,149 @@ private fun MessageComposer(
                     else Text("➤", style = MaterialTheme.typography.titleLarge)
                 }
             }
+            if (emojiVisible) {
+                EmojiPanel(
+                    onEmoji = { emoji ->
+                        if (state.text.length + emoji.length <= 5000) onValueChange(state.text + emoji)
+                    },
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun ComposerContextRow(title: String, preview: String, onCancel: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Text(preview.ifBlank { "Message" }, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+        }
+        IconButton(onClick = onCancel, modifier = Modifier.semantics { contentDescription = "Cancel" }) { Text("×") }
+    }
+}
+
+@Composable
+private fun EmojiPanel(onEmoji: (String) -> Unit) {
+    val rows = listOf(
+        listOf("😀", "😂", "🥰", "😍", "😊", "😭", "😎", "🤔"),
+        listOf("👍", "🙏", "👏", "❤️", "🔥", "🎉", "✅", "💯"),
+        listOf("🌸", "🌞", "⭐", "🍕", "☕", "🎵", "🚀", "🇮🇳"),
+    )
+    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+        rows.forEach { emojis ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                emojis.forEach { emoji ->
+                    TextButton(onClick = { onEmoji(emoji) }, modifier = Modifier.size(44.dp)) { Text(emoji) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageActionsDialog(
+    message: ChatMessage,
+    currentUserId: String,
+    connected: Boolean,
+    onDismiss: () -> Unit,
+    onReply: () -> Unit,
+    onCopy: () -> Unit,
+    onEdit: () -> Unit,
+    onInfo: () -> Unit,
+    onDeleteForMe: () -> Unit,
+    onDeleteForEveryone: () -> Unit,
+) {
+    val now = System.currentTimeMillis()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Message actions") },
+        text = {
+            Column {
+                if (message.canReply(connected)) TextButton(onClick = onReply) { Text("↩  Reply") }
+                if (message.canCopy()) TextButton(onClick = onCopy) { Text("⧉  Copy") }
+                if (message.canEdit(currentUserId, connected, now)) TextButton(onClick = onEdit) { Text("✎  Edit") }
+                if (message.canShowInfo(currentUserId)) TextButton(onClick = onInfo) { Text("ⓘ  Message info") }
+                if (message.canDeleteForMe(connected)) TextButton(onClick = onDeleteForMe) { Text("⌫  Delete for me") }
+                if (message.canDeleteForEveryone(currentUserId, connected, now)) {
+                    TextButton(onClick = onDeleteForEveryone) { Text("⌫  Delete for everyone") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun DeleteMessageDialog(
+    confirmation: DeleteConfirmation,
+    busy: Boolean,
+    error: String?,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { if (!busy) onCancel() },
+        title = { Text(if (confirmation.forEveryone) "Delete for everyone?" else "Delete for me?") },
+        text = {
+            Column {
+                Text(
+                    if (confirmation.forEveryone) {
+                        "This message will be replaced by a deletion notice for both participants."
+                    } else {
+                        "This message will disappear from your view only."
+                    },
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp)) }
+            }
+        },
+        dismissButton = { TextButton(onClick = onCancel, enabled = !busy) { Text("Cancel") } },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = !busy) {
+                if (busy) CircularProgressIndicator(Modifier.size(18.dp)) else Text("Delete")
+            }
+        },
+    )
+}
+
+@Composable
+private fun MessageInfoDialog(message: ChatMessage, receipt: MessageReceipt?, onDismiss: () -> Unit) {
+    val matching = receipt?.takeIf { it.matches(message) }
+    val delivered = matching?.deliveredAt ?: message.deliveredAt
+    val read = matching?.readAt ?: message.readAt
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Message info") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(message.text.ifBlank { if (message.location != null) "Location" else if (message.attachments.isNotEmpty()) "Attachment" else "Message" }, maxLines = 4, modifier = Modifier.padding(12.dp))
+                }
+                InfoRow("Sent", fullDateTime(message.sentAt) ?: "Pending")
+                InfoRow("Delivered", delivered?.let(::fullDateTime) ?: "Not yet delivered")
+                InfoRow("Read", read?.let(::fullDateTime) ?: "Not yet read")
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+        Text(value, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+private fun fullDateTime(value: String): String? = parseServerDate(value)?.let {
+    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(it)
 }
 
 @Composable

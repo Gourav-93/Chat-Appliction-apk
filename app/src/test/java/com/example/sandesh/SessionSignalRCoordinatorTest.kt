@@ -9,6 +9,7 @@ import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.auth.SessionSignalRCoordinator
 import com.example.sandesh.data.auth.SessionSignalROwner
 import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.MessageSendResult
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
@@ -214,6 +215,28 @@ class SessionSignalRCoordinatorTest {
         }
     }
 
+    @Test
+    fun mutationUsesOnlyCurrentOwnedConnectionAndInvalidatesContent() = runBlocking {
+        val factory = FakeConnectionFactory()
+        val coordinator = coordinator(factory)
+        try {
+            coordinator.bind(ownerA)
+            awaitState(coordinator, SessionSignalRConnectionState.Connected)
+            val first = factory.connections.single()
+            val revision = coordinator.contentRevision.value.version
+            assertEquals(MessageMutationResult.Deleted, coordinator.deleteMessage(ownerA, 7, true))
+            assertEquals(1, first.mutationRequests.get())
+            assertEquals(revision + 1, coordinator.contentRevision.value.version)
+
+            coordinator.bind(ownerB)
+            awaitState(coordinator, SessionSignalRConnectionState.Connected)
+            assertEquals(MessageMutationResult.Disconnected, coordinator.deleteMessage(ownerA, 7, true))
+            assertEquals(1, first.mutationRequests.get())
+        } finally {
+            coordinator.shutdown()
+        }
+    }
+
     private fun coordinator(
         factory: FakeConnectionFactory,
         revalidate: suspend (String) -> SessionRevalidation = { SessionRevalidation.Active },
@@ -265,6 +288,7 @@ class SessionSignalRCoordinatorTest {
     ) : SessionSignalRConnection {
         val historyRequests = AtomicInteger()
         val sendRequests = AtomicInteger()
+        val mutationRequests = AtomicInteger()
         private var contentListener: ((Boolean) -> Unit)? = null
 
         override fun setContentListener(listener: (Boolean) -> Unit) {
@@ -277,6 +301,11 @@ class SessionSignalRCoordinatorTest {
             sendRequests.incrementAndGet()
             return MessageSendResult.Accepted
         }
+        override suspend fun deleteMessage(messageId: Int, forEveryone: Boolean): MessageMutationResult {
+            mutationRequests.incrementAndGet()
+            return MessageMutationResult.Deleted
+        }
+
         @Volatile
         var closed = false
             private set

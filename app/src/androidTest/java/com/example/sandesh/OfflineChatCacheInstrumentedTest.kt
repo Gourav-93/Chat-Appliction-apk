@@ -6,6 +6,7 @@ import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
+import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -25,7 +26,12 @@ class OfflineChatCacheInstrumentedTest {
         fun session(token: String) = SessionRecord(token, userId, "Test", null, Long.MAX_VALUE, "https://example.test")
         val first = session("test-session-a")
         val conversation = ConversationSummary(42, peerId, "Peer", null, "Saved preview", null, null, 1, false, false)
-        val message = ChatMessage(7, 42, peerId, "Peer", userId, "private-test-message", "2026-12-03T00:00:00Z", 0, false)
+        val message = ChatMessage(
+            7, 42, peerId, "Peer", userId, "private-test-message", "2026-12-03T00:00:00Z", 0, false,
+            deliveredAt = "2026-12-03T00:00:01Z", readAt = "2026-12-03T00:00:02Z",
+            editedAt = "2026-12-03T00:00:03Z", replyToMessageId = 6,
+            replyPreview = ReplyPreview(peerId, "Peer", "quoted secret", null, "2026-12-02T23:59:00Z"),
+        )
         val cache = OfflineChatCache(context, name)
         val reopened = OfflineChatCache(context, name)
         try {
@@ -36,13 +42,26 @@ class OfflineChatCacheInstrumentedTest {
             assertEquals(listOf(message), cache.readHistory(ticket, 42))
             val files = File(context.noBackupFilesDir, name).walkTopDown().filter { it.isFile }.toList()
             assertTrue(files.isNotEmpty())
-            assertTrue(files.none { String(it.readBytes(), Charsets.ISO_8859_1).contains("private-test-message") })
+            assertTrue(files.none { bytes ->
+                val raw = String(bytes.readBytes(), Charsets.ISO_8859_1)
+                raw.contains("private-test-message") || raw.contains("quoted secret")
+            })
 
             val restored = session("test-session-a")
             reopened.bind(restored, 0)
             val restoredTicket = requireNotNull(reopened.ticket(restored))
             assertEquals(listOf(conversation), reopened.readConversations(restoredTicket, 1))
             assertEquals(listOf(message), reopened.readHistory(restoredTicket, 42))
+            val edited = message.copy(text = "edited secret", editedAt = "2026-12-03T00:01:00Z")
+            reopened.updateEditedMessage(restoredTicket, edited)
+            assertEquals("edited secret", reopened.readHistory(restoredTicket, 42)?.single()?.text)
+            reopened.applyMessageDeletion(restoredTicket, 42, message.id, forEveryone = true)
+            val tombstone = requireNotNull(reopened.readHistory(restoredTicket, 42)?.single())
+            assertTrue(tombstone.isDeletedForEveryone)
+            assertEquals("", tombstone.text)
+            assertNull(tombstone.editedAt)
+            reopened.applyMessageDeletion(restoredTicket, 42, message.id, forEveryone = false)
+            assertEquals(emptyList<ChatMessage>(), reopened.readHistory(restoredTicket, 42))
             // An empty successful page must replace old content, not resurrect it offline.
             reopened.saveHistory(restoredTicket, 42, 1, emptyList())
             assertEquals(emptyList<ChatMessage>(), reopened.readHistory(restoredTicket, 42))
