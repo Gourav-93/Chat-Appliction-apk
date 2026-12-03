@@ -1,16 +1,29 @@
 package com.example.sandesh.ui.chats
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.conversations.ConversationClient
 import com.example.sandesh.data.conversations.ConversationResult
 import com.example.sandesh.model.ConversationSummary
@@ -21,18 +34,30 @@ internal fun ChatListScreen(
     session: SessionRecord,
     onLogout: () -> Unit,
     onUnauthorized: () -> Unit,
-    sessionNotice: String? = null
+    onNewChat: () -> Unit,
+    onConversationSelected: (ConversationSummary) -> Unit,
+    refreshKey: Int = 0,
+    liveRevision: Long = 0L,
+    sensitiveRevision: Long = 0L,
+    loadConversations: suspend (SessionRecord, Int) -> ConversationResult = { session, page ->
+        ConversationClient.getConversations(session, page)
+    },
+    highlightedConversationId: Int? = null,
+    sessionNotice: String? = null,
+    signalRState: SessionSignalRConnectionState = SessionSignalRConnectionState.Disconnected
 ) {
 
-    var pageNumber by remember(session) {
+    var pageNumber by rememberSaveable(session.userId) {
         mutableIntStateOf(1)
     }
 
-    var refreshCount by remember(session) {
+    var refreshCount by rememberSaveable(session.userId) {
         mutableIntStateOf(0)
     }
 
-    var result by remember(session) {
+    val listState = rememberLazyListState()
+
+    var result by remember(session, sensitiveRevision) {
         mutableStateOf<ConversationResult?>(null)
     }
 
@@ -46,24 +71,24 @@ internal fun ChatListScreen(
     LaunchedEffect(
         session,
         pageNumber,
-        refreshCount
+        refreshCount,
+        refreshKey,
+        liveRevision,
+        sensitiveRevision,
+        signalRState == SessionSignalRConnectionState.Connected,
     ) {
-
-        result = null
-
-        val response =
-            ConversationClient.getConversations(
-                session = session,
-                pageNumber = pageNumber
-            )
+        // Keep the current page visible during a refresh; the gateway only falls back
+        // to disk for transport/server failures, not authentication/access denials.
+        val response = loadConversations(session, pageNumber)
 
         if (response == ConversationResult.Unauthorized) {
 
             unauthorized()
 
         } else {
-
-            result = response
+            result = if (response is ConversationResult.Failure && response.allowCached) {
+                (result as? ConversationResult.Success)?.copy(fromCache = true) ?: response
+            } else response
         }
     }
 
@@ -72,10 +97,12 @@ internal fun ChatListScreen(
             .fillMaxSize()
             .padding(contentPadding)
     ) {
-
-        Column(
-            modifier = Modifier.fillMaxSize()
-        ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 88.dp)
+            ) {
 
             // Dashboard Header
 
@@ -116,9 +143,6 @@ internal fun ChatListScreen(
 
                 TextButton(
                     onClick = {
-
-                        result = null
-
                         refreshCount++
                     },
 
@@ -153,6 +177,25 @@ internal fun ChatListScreen(
 
                     color = MaterialTheme
                         .colorScheme.onSurfaceVariant
+                )
+            }
+
+            val connectionStatus = when (signalRState) {
+                SessionSignalRConnectionState.Connecting -> R.string.chat_connection_connecting
+                SessionSignalRConnectionState.Reconnecting -> R.string.chat_connection_reconnecting
+                SessionSignalRConnectionState.Disconnected ->
+                    R.string.chat_connection_disconnected.takeIf { sessionNotice == null }
+                SessionSignalRConnectionState.Connected -> null
+            }
+
+            if (connectionStatus != null) {
+                Text(
+                    text = stringResource(connectionStatus),
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
@@ -221,6 +264,11 @@ internal fun ChatListScreen(
 
                                 Text("Retry")
                             }
+                            if (pageNumber > 1) {
+                                TextButton(onClick = { result = null; pageNumber-- }) {
+                                    Text("Previous page")
+                                }
+                            }
                         }
                     }
                 }
@@ -229,6 +277,34 @@ internal fun ChatListScreen(
 
                     val conversations =
                         currentResult.conversations
+
+                    if (currentResult.fromCache) {
+                        Text(
+                            text = "Offline - showing saved chats. Updates may be out of date.",
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (
+                        highlightedConversationId != null &&
+                        conversations.none {
+                            it.conversationId == highlightedConversationId
+                        }
+                    ) {
+                        Text(
+                            text = stringResource(
+                                R.string.new_chat_created_not_visible,
+                            ),
+                            modifier = Modifier.padding(
+                                horizontal = 16.dp,
+                                vertical = 8.dp,
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
 
                     if (conversations.isEmpty()) {
 
@@ -253,6 +329,7 @@ internal fun ChatListScreen(
                     } else {
 
                         LazyColumn(
+                            state = listState,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
@@ -268,7 +345,10 @@ internal fun ChatListScreen(
                             ) { conversation ->
 
                                 ConversationRow(
-                                    conversation = conversation
+                                    conversation = conversation,
+                                    highlighted = conversation.conversationId ==
+                                            highlightedConversationId,
+                                    onClick = { onConversationSelected(conversation) },
                                 )
 
                                 HorizontalDivider(
@@ -329,13 +409,29 @@ internal fun ChatListScreen(
                     }
                 }
             }
+            }
+
+            FloatingActionButton(
+                onClick = onNewChat,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(16.dp)
+                    .semantics {
+                        contentDescription = "New chat"
+                        role = Role.Button
+                    }
+            ) {
+                Text("+", style = MaterialTheme.typography.headlineSmall)
+            }
         }
     }
 }
 
 @Composable
 private fun ConversationRow(
-    conversation: ConversationSummary
+    conversation: ConversationSummary,
+    highlighted: Boolean,
+    onClick: () -> Unit,
 ) {
 
     val contactName =
@@ -348,6 +444,18 @@ private fun ConversationRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .background(
+                if (highlighted) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+            )
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "Open chat with $contactName",
+                onClick = onClick,
+            )
             .padding(
                 horizontal = 16.dp,
                 vertical = 12.dp
