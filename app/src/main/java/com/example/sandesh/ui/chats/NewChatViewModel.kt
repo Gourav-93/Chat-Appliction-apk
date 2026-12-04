@@ -9,6 +9,7 @@ import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.conversations.ConversationClient
 import com.example.sandesh.data.conversations.ConversationCreationResult
 import com.example.sandesh.data.users.UserClient
+import com.example.sandesh.data.users.InvitationResult
 import com.example.sandesh.data.users.UserSearchResult
 import com.example.sandesh.model.UserSummary
 import kotlinx.coroutines.CoroutineScope
@@ -33,7 +34,7 @@ internal fun normalizeIndianMobileNumber(input: String): MobileNumberNormalizati
 
     if (trimmed.any { character ->
             !character.isDigit() && !character.isWhitespace() &&
-                character != '-' && character != '+'
+                    character != '-' && character != '+'
         }
     ) {
         return MobileNumberNormalization.Invalid(
@@ -80,6 +81,8 @@ internal sealed interface NewChatUiState {
     data object Searching : NewChatUiState
     data class UserFound(val user: UserSummary) : NewChatUiState
     data object UserNotFound : NewChatUiState
+    data object Inviting : NewChatUiState
+    data class InvitationPreview(val message: String, val succeeded: Boolean) : NewChatUiState
     data class CreatingConversation(val user: UserSummary) : NewChatUiState
     data class ConversationCreated(
         val conversationId: Int,
@@ -93,6 +96,9 @@ internal sealed interface NewChatUiState {
 }
 
 internal interface NewChatGateway {
+    suspend fun previewInvitation(session: SessionRecord, mobileNumber: String): InvitationResult =
+        UserClient.previewInvitation(session, mobileNumber)
+
     suspend fun searchUsers(
         session: SessionRecord,
         normalizedMobileNumber: String,
@@ -232,6 +238,26 @@ internal class NewChatViewModel(
                     activeSearchQuery = null
                 }
             }
+        }
+    }
+
+    fun invite(session: SessionRecord) {
+        if (!com.example.sandesh.BuildConfig.DEBUG || requestJob?.isActive == true) return
+        val current = state
+        if (current != NewChatUiState.UserNotFound &&
+            !(current is NewChatUiState.InvitationPreview && !current.succeeded)) return
+        val number = (normalizeIndianMobileNumber(mobileNumber) as? MobileNumberNormalization.Valid)?.e164 ?: return
+        val generation = ++requestGeneration
+        state = NewChatUiState.Inviting
+        requestJob = requestScope.launch {
+            try {
+                val next = when (val result = gateway.previewInvitation(session, number)) {
+                    is InvitationResult.Success -> NewChatUiState.InvitationPreview(result.message, true)
+                    is InvitationResult.Failure -> NewChatUiState.InvitationPreview(result.message, false)
+                    InvitationResult.Unauthorized -> NewChatUiState.Unauthorized
+                }
+                publish(generation, next)
+            } finally { if (generation == requestGeneration) requestJob = null }
         }
     }
 

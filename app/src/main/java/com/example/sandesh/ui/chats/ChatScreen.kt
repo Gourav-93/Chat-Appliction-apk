@@ -54,10 +54,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.users.BlockResult
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.MessageReceipt
 import com.example.sandesh.model.ReceiptLevel
@@ -75,6 +78,8 @@ internal fun ChatScreen(
     contentPadding: PaddingValues,
     session: SessionRecord,
     selection: ChatSelection,
+    blockControl: ChatBlockControl,
+    setBlocked: suspend (Boolean) -> BlockResult<Boolean>,
     history: ChatHistoryState,
     composer: ComposerState,
     actions: MessageActionState,
@@ -101,27 +106,50 @@ internal fun ChatScreen(
     onAttachment: (com.example.sandesh.model.Attachment) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onLocation: (com.example.sandesh.model.SharedLocation?) -> Unit,
+    privacyAuthorized: Boolean = false,
     contactAlias: String? = null,
     onSaveContactAlias: (String) -> Boolean = { false },
+    onConversationAction: (ConversationActionRequest) -> Unit = {},
+    onPrivacyAction: (() -> Unit)? = null,
+    conversationActionBusy: Boolean = false,
 ) {
-    val canShowContactInfo = !history.restricted && !selection.isLocked && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
+    val canShowContactInfo = !history.restricted && (!selection.isLocked || privacyAuthorized) && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
     var showContactInfo by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
     var showChatMenu by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
     val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
-    if (showContactInfo && canShowContactInfo) {
-        ContactInfoDialog(selection, contactAlias, onSaveContactAlias, onDismiss = { showContactInfo = false })
-    }
     var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
+    val canChangeBlock = canShowContactInfo && connected && !history.fromCache &&
+            blockControl.blocked != null && !blockControl.busy && !composer.sending && !mediaBusy && !actions.busy
+    blockControl.pending?.takeIf { canChangeBlock }?.let { desired ->
+        BlockConfirmation(displayName, desired, onCancel = { blockControl.pending = null }, onConfirm = {
+            blockControl.pending = null
+            blockControl.busy = true
+            blockControl.error = null
+            coroutineScope.launch {
+                try {
+                    when (val result = setBlocked(desired)) {
+                        is BlockResult.Success -> blockControl.blocked = result.value
+                        is BlockResult.Failure -> { blockControl.blocked = null; blockControl.error = result.message }
+                        BlockResult.Unauthorized -> blockControl.blocked = null
+                    }
+                } finally { blockControl.busy = false; blockControl.refresh++ }
+            }
+        })
+    }
+    LaunchedEffect(canChangeBlock) { if (!canChangeBlock) blockControl.pending = null }
+    LaunchedEffect(blockControl.canCompose) { if (!blockControl.canCompose) mediaBusy = false }
     val context = LocalContext.current
     val clipboard = remember(context) {
         context.getSystemService(android.content.ClipboardManager::class.java)
     }
-    var initialScrollComplete by rememberSaveable(selection.conversationId) {
-        mutableStateOf(false)
-    }
-    var previousLastId by rememberSaveable(selection.conversationId) { mutableStateOf<Int?>(null) }
+    val scrollCompleteState = if (selection.isLocked) remember(selection.conversationId) { mutableStateOf(false) }
+    else rememberSaveable(selection.conversationId) { mutableStateOf(false) }
+    var initialScrollComplete by scrollCompleteState
+    val previousIdState = if (selection.isLocked) remember(selection.conversationId) { mutableStateOf<Int?>(null) }
+    else rememberSaveable(selection.conversationId) { mutableStateOf<Int?>(null) }
+    var previousLastId by previousIdState
 
     LaunchedEffect(history.messages.lastOrNull()?.id, history.isLoading) {
         val last = history.messages.lastOrNull()
@@ -142,6 +170,24 @@ internal fun ChatScreen(
         }
     }
 
+    fun jumpToMessage(id: Int) {
+        val index = history.messages.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) + (if (history.error != null) 1 else 0)
+        coroutineScope.launch { listState.animateScrollToItem(prefix + index) }
+    }
+    if (showContactInfo && canShowContactInfo) {
+        ContactDetailsDialog(selection, contactAlias, session, history, connected, mediaAuthorized,
+            onSaveContactAlias, onDismiss = { showContactInfo = false },
+            onJump = { id -> showContactInfo = false; jumpToMessage(id) },
+            onLoadOlder = onLoadOlder, onRetry = onRetry,
+            actionsEnabled = connected && !history.fromCache && !history.isLoading && !history.isLoadingOlder &&
+                    !conversationActionBusy && !composer.sending && !mediaBusy && !actions.busy && !blockControl.busy,
+            onAction = { request -> showContactInfo = false; onConversationAction(request) },
+            onPrivacy = onPrivacyAction?.let { action -> { showContactInfo = false; action() } },
+            blocked = blockControl.blocked, blockEnabled = canChangeBlock,
+            onBlock = { showContactInfo = false; blockControl.pending = blockControl.blocked != true })
+    }
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -162,7 +208,7 @@ internal fun ChatScreen(
                             )
                             val presence = participantActivity.presence
                             val subtitle = when {
-                                history.restricted || selection.isLocked -> null
+                                history.restricted || (selection.isLocked && !privacyAuthorized) -> null
                                 history.fromCache -> "Offline - saved history"
                                 !connected -> "Live connection unavailable"
                                 participantActivity.typing -> "Typing…"
@@ -190,6 +236,8 @@ internal fun ChatScreen(
                         IconButton(onClick = { showChatMenu = true }, modifier = Modifier.semantics { contentDescription = "Chat options" }) { Text("⋮", style = MaterialTheme.typography.headlineSmall) }
                         DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
                             DropdownMenuItem(text = { Text("Contact info") }, onClick = { showChatMenu = false; showContactInfo = true })
+                            DropdownMenuItem(text = { Text(if (blockControl.blocked == true) "Unblock user" else "Block user") },
+                                enabled = canChangeBlock, onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false })
                         }
                     }
                 },
@@ -206,11 +254,15 @@ internal fun ChatScreen(
             )
         },
         bottomBar = {
-            if (!history.restricted && !selection.isLocked) {
-                Column {
+            if (!history.restricted && (!selection.isLocked || privacyAuthorized)) {
+                if (!blockControl.canCompose) {
+                    BlockedComposer(blockControl, connected && !history.fromCache, onUnblock = {
+                        if (canChangeBlock) blockControl.pending = false
+                    })
+                } else Column {
                     MediaComposerTools(session, selection.conversationId, composer,
                         enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
-                        busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = mediaAuthorized,
+                        busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
                         onAttachment = onAttachment, onRemove = onRemoveAttachment, onLocation = onLocation)
                     MessageComposer(
                         state = composer,
@@ -308,11 +360,10 @@ internal fun ChatScreen(
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
                                 onReplyClick = message.replyToMessageId?.let { replyId ->
                                     val targetIndex = history.messages.indexOfFirst { it.id == replyId }
-                                    if (targetIndex >= 0) ({
-                                        val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) +
-                                                (if (history.error != null) 1 else 0)
-                                        coroutineScope.launch { listState.animateScrollToItem(prefix + targetIndex) }
-                                    }) else null
+                                    ({
+                                        if (targetIndex >= 0) jumpToMessage(replyId)
+                                        else android.widget.Toast.makeText(context, "Original message is not on the loaded pages.", android.widget.Toast.LENGTH_SHORT).show()
+                                    })
                                 },
                             )
                         }
@@ -328,13 +379,14 @@ internal fun ChatScreen(
             currentUserId = session.userId,
             connected = connected,
             onDismiss = onDismissActions,
-            onReply = { onReply(message) },
+            composerAllowed = blockControl.canCompose,
+            onReply = { if (blockControl.canCompose) onReply(message) },
             onCopy = {
                 clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Message", message.text))
                 android.widget.Toast.makeText(context, "Message copied", android.widget.Toast.LENGTH_SHORT).show()
                 onDismissActions()
             },
-            onEdit = { onEdit(message) },
+            onEdit = { if (blockControl.canCompose) onEdit(message) },
             onInfo = { onMessageInfo(message) },
             onDeleteForMe = { onRequestDelete(message, false) },
             onDeleteForEveryone = { onRequestDelete(message, true) },
@@ -498,6 +550,23 @@ private fun MessageComposer(
     onCancelEdit: () -> Unit,
 ) {
     var emojiVisible by remember { mutableStateOf(false) }
+    val catalog = rememberEmojiCatalog()
+    var editingValue by remember { mutableStateOf(TextFieldValue(state.text, TextRange(state.text.length))) }
+    val field = if (editingValue.text == state.text) editingValue else TextFieldValue(state.text, TextRange(state.text.length))
+    val inputEnabled = !state.sending && !state.uncertain
+    val token = if (field.selection.collapsed && field.composition == null && inputEnabled)
+        findEmojiToken(field.text, field.selection.end) else null
+    val suggestions = remember(catalog, token?.query) { token?.let { catalog?.suggestions(it.query) }.orEmpty() }
+    fun applyValue(value: TextFieldValue) {
+        if (value.text.length > 5000 || !inputEnabled) return
+        editingValue = value
+        if (value.text != state.text) onValueChange(value.text)
+    }
+    fun insertEmoji(emoji: String, start: Int = field.selection.min, end: Int = field.selection.max) {
+        val text = field.text.replaceRange(start, end, emoji)
+        applyValue(TextFieldValue(text, TextRange(start + emoji.length)))
+    }
+    LaunchedEffect(inputEnabled) { if (!inputEnabled) emojiVisible = false }
     Surface(tonalElevation = 3.dp) {
         Column {
             if (state.editingMessageId != null) {
@@ -511,6 +580,9 @@ private fun MessageComposer(
                 Text("Message may already have been sent. Retry safely or discard this draft.", modifier = Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = onDiscardDraft) { Text("Discard draft") }
             }
+            EmojiSuggestionRow(suggestions) { entry ->
+                if (token != null && catalog != null) insertEmoji(entry.emoji, token.start, emojiReplacementEnd(field.text, token, catalog))
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -519,13 +591,20 @@ private fun MessageComposer(
             ) {
                 IconButton(
                     onClick = { emojiVisible = !emojiVisible },
-                    enabled = !state.sending,
+                    enabled = inputEnabled,
                     modifier = Modifier.semantics { contentDescription = "Choose emoji" },
                 ) { Text("☺", style = MaterialTheme.typography.titleLarge) }
                 OutlinedTextField(
-                    value = state.text,
-                    onValueChange = onValueChange,
-                    enabled = !state.sending && !state.uncertain,
+                    value = field,
+                    onValueChange = { value ->
+                        val closed = if (value.text != field.text && value.composition == null && value.selection.collapsed)
+                            findEmojiToken(value.text, value.selection.end, closed = true) else null
+                        val emoji = closed?.let { catalog?.resolve(it.query)?.emoji }
+                        if (closed != null && emoji != null) {
+                            applyValue(TextFieldValue(value.text.replaceRange(closed.start, closed.end, emoji), TextRange(closed.start + emoji.length)))
+                        } else applyValue(value)
+                    },
+                    enabled = inputEnabled,
                     modifier = Modifier.weight(1f),
                     placeholder = { Text(stringResource(R.string.chat_composer_hint)) },
                     maxLines = 4,
@@ -544,12 +623,8 @@ private fun MessageComposer(
                     else Text("➤", style = MaterialTheme.typography.titleLarge)
                 }
             }
-            if (emojiVisible) {
-                EmojiPanel(
-                    onEmoji = { emoji ->
-                        if (state.text.length + emoji.length <= 5000) onValueChange(state.text + emoji)
-                    },
-                )
+            if (emojiVisible && inputEnabled) {
+                EmojiPickerDialog(catalog, onEmoji = { insertEmoji(it); emojiVisible = false }, onDismiss = { emojiVisible = false })
             }
         }
     }
@@ -570,29 +645,12 @@ private fun ComposerContextRow(title: String, preview: String, onCancel: () -> U
 }
 
 @Composable
-private fun EmojiPanel(onEmoji: (String) -> Unit) {
-    val rows = listOf(
-        listOf("😀", "😂", "🥰", "😍", "😊", "😭", "😎", "🤔"),
-        listOf("👍", "🙏", "👏", "❤️", "🔥", "🎉", "✅", "💯"),
-        listOf("🌸", "🌞", "⭐", "🍕", "☕", "🎵", "🚀", "🇮🇳"),
-    )
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-        rows.forEach { emojis ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-                emojis.forEach { emoji ->
-                    TextButton(onClick = { onEmoji(emoji) }, modifier = Modifier.size(44.dp)) { Text(emoji) }
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun MessageActionsDialog(
     message: ChatMessage,
     currentUserId: String,
     connected: Boolean,
     onDismiss: () -> Unit,
+    composerAllowed: Boolean,
     onReply: () -> Unit,
     onCopy: () -> Unit,
     onEdit: () -> Unit,
@@ -606,9 +664,9 @@ private fun MessageActionsDialog(
         title = { Text("Message actions") },
         text = {
             Column {
-                if (message.canReply(connected)) TextButton(onClick = onReply) { Text("↩  Reply") }
+                if (composerAllowed && message.canReply(connected)) TextButton(onClick = onReply) { Text("↩  Reply") }
                 if (message.canCopy()) TextButton(onClick = onCopy) { Text("⧉  Copy") }
-                if (message.canEdit(currentUserId, connected, now)) TextButton(onClick = onEdit) { Text("✎  Edit") }
+                if (composerAllowed && message.canEdit(currentUserId, connected, now)) TextButton(onClick = onEdit) { Text("✎  Edit") }
                 if (message.canShowInfo(currentUserId)) TextButton(onClick = onInfo) { Text("ⓘ  Message info") }
                 if (message.canDeleteForMe(connected)) TextButton(onClick = onDeleteForMe) { Text("⌫  Delete for me") }
                 if (message.canDeleteForEveryone(currentUserId, connected, now)) {
@@ -735,7 +793,12 @@ private fun parseServerDate(value: String): Date? {
 
 private fun messageDateLabel(value: String): String {
     val date = parseServerDate(value) ?: return value.take(10)
-    return DateFormat.getDateInstance(DateFormat.MEDIUM).format(date)
+    val day = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    val today = java.util.Calendar.getInstance()
+    if (day.format(date) == day.format(today.time)) return "Today"
+    today.add(java.util.Calendar.DAY_OF_YEAR, -1)
+    if (day.format(date) == day.format(today.time)) return "Yesterday"
+    return DateFormat.getDateInstance(DateFormat.LONG).format(date)
 }
 
 private fun messageTimeLabel(value: String): String {

@@ -22,6 +22,7 @@ android {
 
     buildTypes {
         release {
+            manifestPlaceholders["sandeshBackendOrigin"] = providers.gradleProperty("SANDESH_BACKEND_ORIGIN").orElse("").get().trim().trimEnd('/')
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")

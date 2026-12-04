@@ -66,7 +66,7 @@ internal fun interface MessageSendGateway {
 
 internal fun interface MediaSendGateway {
     suspend fun send(session: SessionRecord, conversationId: Int, text: String, clientMessageId: UUID,
-        replyToMessageId: Int?, attachmentIds: List<String>, location: SharedLocation?): MessageSendResult
+                     replyToMessageId: Int?, attachmentIds: List<String>, location: SharedLocation?): MessageSendResult
 }
 
 internal data class ComposerState(
@@ -114,6 +114,7 @@ internal class ChatViewModel(
     private val locallyDeletedForMe = mutableSetOf<Int>()
     private val locallyDeletedForEveryone = mutableSetOf<Int>()
     private val locallyEdited = mutableMapOf<Int, ChatMessage>()
+    private var privateAuthorized = false
     private val drafts = mutableMapOf<Int, ComposerState>()
     var composer by mutableStateOf(ComposerState())
         private set
@@ -123,7 +124,7 @@ internal class ChatViewModel(
     private fun updateComposer(value: ComposerState) {
         composer = value
         selection?.let { selected ->
-            if (value == ComposerState()) drafts.remove(selected.conversationId)
+            if (selected.isLocked || value == ComposerState()) drafts.remove(selected.conversationId)
             else drafts[selected.conversationId] = value
         }
     }
@@ -208,7 +209,7 @@ internal class ChatViewModel(
         val session = boundSession ?: return
         val connected = previousConnectionState == SessionSignalRConnectionState.Connected
         val allowed = if (forEveryone) message.canDeleteForEveryone(session.userId, connected, nowMillis())
-            else message.canDeleteForMe(connected)
+        else message.canDeleteForMe(connected)
         if (allowed) actions = MessageActionState(deleteConfirmation = DeleteConfirmation(message, forEveryone))
     }
 
@@ -221,7 +222,7 @@ internal class ChatViewModel(
     fun sendMessage(sendGateway: MessageSendGateway, mediaGateway: MediaSendGateway? = null) {
         val selected = selection ?: return
         val session = boundSession ?: return
-        if (composer.sending || history.restricted || history.loadedPage == 0 || selected.isLocked ||
+        if (composer.sending || history.restricted || history.loadedPage == 0 || (selected.isLocked && !privateAuthorized) ||
             previousConnectionState != SessionSignalRConnectionState.Connected) return
         val text = composer.text.trim()
         val attachments = composer.attachments
@@ -420,6 +421,7 @@ internal class ChatViewModel(
         session: SessionRecord,
         conversation: ConversationSummary,
         historyGateway: MessageHistoryGateway,
+        privacyAuthorized: Boolean = false,
     ) {
         val next = ChatSelection(
             conversationId = conversation.conversationId,
@@ -443,14 +445,15 @@ internal class ChatViewModel(
         boundSession = session
         gateway = historyGateway
         selection = next
+        privateAuthorized = privacyAuthorized && next.isLocked
         composer = if (next.isLocked) ComposerState() else drafts[next.conversationId] ?: ComposerState()
         if (next.isLocked) drafts.remove(next.conversationId)
-        history = if (next.isLocked) {
+        history = if (next.isLocked && !privateAuthorized) {
             ChatHistoryState(restricted = true)
         } else {
             ChatHistoryState()
         }
-        if (!next.isLocked) loadPage(pageNumber = 1, retainMessages = false)
+        if (!next.isLocked || privateAuthorized) loadPage(pageNumber = 1, retainMessages = false)
     }
 
     fun closeConversation() {
@@ -465,6 +468,7 @@ internal class ChatViewModel(
         requestGeneration++
         refreshWhenIdle = false
         selection = null
+        privateAuthorized = false
         boundSession = null
         gateway = null
         history = ChatHistoryState()
@@ -481,7 +485,7 @@ internal class ChatViewModel(
 
     fun retry() {
         val current = selection ?: return
-        if (requestJob?.isActive == true || current.isLocked) return
+        if (requestJob?.isActive == true || (current.isLocked && !privateAuthorized)) return
         val page = history.failedPage
             ?: if (history.loadedPage > 0) history.loadedPage + 1 else 1
         loadPage(pageNumber = page, retainMessages = history.messages.isNotEmpty())
@@ -496,6 +500,10 @@ internal class ChatViewModel(
         val reconnected = state == SessionSignalRConnectionState.Connected &&
                 previousConnectionState != SessionSignalRConnectionState.Connected
         previousConnectionState = state
+        if (state != SessionSignalRConnectionState.Connected && selection?.isLocked == true) {
+            closeConversation()
+            return
+        }
         if (state != SessionSignalRConnectionState.Connected && history.loadedPage > 0) {
             history = history.copy(loadedPage = 0, hasMore = false, fromCache = true, failedPage = 1)
         }

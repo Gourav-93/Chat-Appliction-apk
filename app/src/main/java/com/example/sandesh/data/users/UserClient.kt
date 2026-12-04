@@ -26,7 +26,55 @@ internal sealed interface UserSearchResult {
     ) : UserSearchResult
 }
 
+internal sealed interface InvitationResult {
+    data class Success(val message: String) : InvitationResult
+    data object Unauthorized : InvitationResult
+    data class Failure(val message: String) : InvitationResult
+}
+
 internal object UserClient {
+    suspend fun previewInvitation(session: SessionRecord, mobileNumber: String): InvitationResult =
+        withContext(Dispatchers.IO) {
+            try {
+                val connection = (URL("${session.backendOrigin.trimEnd('/')}/api/invitations/preview")
+                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = TimeoutMillis
+                    readTimeout = TimeoutMillis
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    doOutput = true
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Authorization", "Bearer ${session.token}")
+                }
+                try {
+                    val body = JSONObject().put("mobileNumber", mobileNumber).toString()
+                    connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                    when (connection.responseCode) {
+                        200 -> {
+                            val response = JSONObject(connection.readResponse())
+                            val message = response.optString("message")
+                            if (response.optString("status") == "previewed" && message.isNotBlank())
+                                InvitationResult.Success(message)
+                            else InvitationResult.Failure("Unexpected invitation preview response.")
+                        }
+                        401 -> InvitationResult.Unauthorized
+                        404 -> InvitationResult.Failure("Invitation preview is only available in backend Development mode.")
+                        429 -> InvitationResult.Failure("Too many invitations. Please wait and retry.")
+                        else -> InvitationResult.Failure(connection.errorMessage("Unable to prepare invitation."))
+                    }
+                } finally { connection.disconnect() }
+            } catch (_: IOException) {
+                coroutineContext.ensureActive()
+                InvitationResult.Failure("Cannot connect to the server. Try again.")
+            } catch (_: JSONException) {
+                InvitationResult.Failure("Invalid invitation response.")
+            } catch (_: IllegalArgumentException) {
+                InvitationResult.Failure("Invalid invitation request.")
+            }
+        }
+
     private const val TimeoutMillis = 15_000
 
     suspend fun searchUsers(
@@ -36,17 +84,17 @@ internal object UserClient {
         try {
             val query = URLEncoder.encode(normalizedMobileNumber, Charsets.UTF_8.name())
             val connection = (
-                URL("${session.backendOrigin.trimEnd('/')}/api/users/search?q=$query")
-                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection
-                ).apply {
-                requestMethod = "GET"
-                connectTimeout = TimeoutMillis
-                readTimeout = TimeoutMillis
-                instanceFollowRedirects = false
-                useCaches = false
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("Authorization", "Bearer ${session.token}")
-            }
+                    URL("${session.backendOrigin.trimEnd('/')}/api/users/search?q=$query")
+                        .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                    ).apply {
+                    requestMethod = "GET"
+                    connectTimeout = TimeoutMillis
+                    readTimeout = TimeoutMillis
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Authorization", "Bearer ${session.token}")
+                }
             try {
                 when (val status = connection.responseCode) {
                     HttpURLConnection.HTTP_OK ->

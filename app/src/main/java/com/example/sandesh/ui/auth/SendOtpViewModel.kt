@@ -24,6 +24,9 @@ import com.example.sandesh.data.auth.SessionSignalROwner
 import com.example.sandesh.data.messages.MessageHistoryResult
 import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.OfflineChatCache
+import com.example.sandesh.data.conversations.ConversationAction
+import com.example.sandesh.data.conversations.ConversationActionResult
+import com.example.sandesh.data.conversations.ConversationSection
 import com.example.sandesh.data.conversations.ConversationClient
 import com.example.sandesh.data.conversations.ConversationResult
 import kotlinx.coroutines.currentCoroutineContext
@@ -665,6 +668,7 @@ internal class SendOtpViewModel(
     }
 
     private fun stopSessionWork(): Long {
+        (authenticationState as? AuthenticationState.Authenticated)?.session?.let { com.example.sandesh.data.privacy.PrivacyMemory.clear(it) }
         retireOfflineCache()
         val generation = ++sessionGeneration
         validationJob?.cancel()
@@ -688,17 +692,39 @@ internal class SendOtpViewModel(
     private fun ownsOfflineRequest(session: SessionRecord, revision: Long): Boolean {
         val current = authenticationState as? AuthenticationState.Authenticated ?: return false
         return current.session === session && remainingMillis(session, current.elapsedDeadline) > 0L &&
-            contentRevision.value.sensitiveVersion == revision
+                contentRevision.value.sensitiveVersion == revision
     }
 
-    suspend fun loadConversations(expectedSession: SessionRecord, page: Int): ConversationResult {
+    fun revokePrivacy(expectedSession: SessionRecord, grant: com.example.sandesh.data.privacy.PrivacyGrant) {
+        viewModelScope.launch {
+            try { com.example.sandesh.data.privacy.PrivacyClient.revoke(expectedSession, grant) }
+            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+            catch (_: Exception) { /* The server deadline still applies. */ }
+        }
+    }
+
+    suspend fun authorizePrivacy(expectedSession: SessionRecord, token: String): Boolean {
+        val owner = currentActivityOwner(expectedSession) ?: return false
+        return signalRCoordinator.authorizePrivacy(owner, token) && currentActivityOwner(expectedSession) != null
+    }
+
+    suspend fun invalidatePrivacyContents(expectedSession: SessionRecord) {
+        val owner = currentActivityOwner(expectedSession) ?: return
+        invalidateOfflineContents()
+        offlineCache?.flushInvalidation()
+        signalRCoordinator.invalidateAfterConversationAction(owner)
+    }
+
+    suspend fun loadConversations(
+        expectedSession: SessionRecord, page: Int, section: ConversationSection = ConversationSection.Normal,
+    ): ConversationResult {
         checkSessionExpiration()
         val revision = contentRevision.value.sensitiveVersion
         if (!ownsOfflineRequest(expectedSession, revision)) return ConversationResult.Unauthorized
         val cache = offlineCache
         cache?.observeSensitiveRevision(revision)
-        val ticket = cache?.ticket(expectedSession)
-        val result = ConversationClient.getConversations(expectedSession, page)
+        val ticket = if (section == ConversationSection.Normal) cache?.ticket(expectedSession) else null
+        val result = ConversationClient.getConversations(expectedSession, page, section)
         currentCoroutineContext().ensureActive()
         if (!ownsOfflineRequest(expectedSession, revision)) {
             return ConversationResult.Failure("Chat access changed. Please refresh.")
@@ -720,7 +746,24 @@ internal class SendOtpViewModel(
             }
         }
         return if (ownsOfflineRequest(expectedSession, revision)) response
-            else ConversationResult.Failure("Chat access changed. Please refresh.")
+        else ConversationResult.Failure("Chat access changed. Please refresh.")
+    }
+
+    suspend fun performConversationAction(
+        expectedSession: SessionRecord, conversationId: Int, action: ConversationAction,
+    ): ConversationActionResult {
+        val owner = currentActivityOwner(expectedSession) ?: return ConversationActionResult.Unauthorized
+        // Retire cached previews/history before a destructive request, even if its response is lost.
+        invalidateOfflineContents()
+        offlineCache?.flushInvalidation()
+        if (currentActivityOwner(expectedSession) == null) return ConversationActionResult.Unauthorized
+        val result = ConversationClient.performAction(expectedSession, conversationId, action)
+        currentCoroutineContext().ensureActive()
+        if (currentActivityOwner(expectedSession) == null) return ConversationActionResult.Unauthorized
+        invalidateOfflineContents()
+        // Do not depend on SignalR delivering the server's invalidation event.
+        signalRCoordinator.invalidateAfterConversationAction(owner)
+        return result
     }
 
     suspend fun loadMessageHistory(
@@ -734,7 +777,8 @@ internal class SendOtpViewModel(
         if (!ownsOfflineRequest(expectedSession, revision)) return MessageHistoryResult.Disconnected
         val cache = offlineCache
         cache?.observeSensitiveRevision(revision)
-        val ticket = cache?.ticket(expectedSession)
+        val privateRequest = com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)
+        val ticket = if (privateRequest) null else cache?.ticket(expectedSession)
         val result = signalRCoordinator.requestMessages(
             signalROwner(expectedSession), conversationId, pageNumber, pageSize
         )
@@ -787,10 +831,10 @@ internal class SendOtpViewModel(
         expectedSession: SessionRecord, messageId: Int, text: String
     ): MessageMutationResult {
         val owner = currentActivityOwner(expectedSession) ?: return MessageMutationResult.Disconnected
-        val ticket = offlineCache?.ticket(expectedSession)
+        val ticket = if (com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)) null else offlineCache?.ticket(expectedSession)
         val result = signalRCoordinator.editMessage(owner, messageId, text)
         if (result is MessageMutationResult.Edited && ticket != null) {
-            offlineCache.updateEditedMessage(ticket, result.message)
+            offlineCache?.updateEditedMessage(ticket, result.message)
         }
         return result
     }
@@ -802,7 +846,7 @@ internal class SendOtpViewModel(
         forEveryone: Boolean,
     ): MessageMutationResult {
         val owner = currentActivityOwner(expectedSession) ?: return MessageMutationResult.Disconnected
-        val ticket = offlineCache?.ticket(expectedSession)
+        val ticket = if (com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)) null else offlineCache?.ticket(expectedSession)
         val result = signalRCoordinator.deleteMessage(owner, messageId, forEveryone)
         if (result == MessageMutationResult.Deleted && ticket != null) {
             offlineCache?.applyMessageDeletion(ticket, conversationId, messageId, forEveryone)
@@ -818,6 +862,29 @@ internal class SendOtpViewModel(
         val current = authenticationState as? AuthenticationState.Authenticated ?: return null
         if (current.session !== expectedSession) return null
         return signalROwner(expectedSession)
+    }
+
+    // Block requests use the same authenticated session ownership checks as other chat APIs.
+    private suspend fun <T> ownedBlockRequest(session: SessionRecord,
+                                              request: suspend () -> com.example.sandesh.data.users.BlockResult<T>): com.example.sandesh.data.users.BlockResult<T> {
+        if (currentActivityOwner(session) == null) return com.example.sandesh.data.users.BlockResult.Unauthorized
+        val result = request()
+        currentCoroutineContext().ensureActive()
+        if (currentActivityOwner(session) == null) return com.example.sandesh.data.users.BlockResult.Unauthorized
+        if (result == com.example.sandesh.data.users.BlockResult.Unauthorized) onConversationUnauthorized(session)
+        return result
+    }
+
+    suspend fun getBlockStatus(session: SessionRecord, userId: String) = ownedBlockRequest(session) {
+        com.example.sandesh.data.users.UserBlockClient.status(session, userId)
+    }
+
+    suspend fun setUserBlocked(session: SessionRecord, userId: String, blocked: Boolean) = ownedBlockRequest(session) {
+        com.example.sandesh.data.users.UserBlockClient.setBlocked(session, userId, blocked)
+    }
+
+    suspend fun loadBlockedUsers(session: SessionRecord) = ownedBlockRequest(session) {
+        com.example.sandesh.data.users.UserBlockClient.list(session)
     }
 
     suspend fun markConversationRead(session: SessionRecord, id: Int): Boolean {

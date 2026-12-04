@@ -21,7 +21,7 @@ import com.example.sandesh.model.contactDisplayName
 
 @Composable
 internal fun DashboardProfileMenu(session: SessionRecord, darkTheme: Boolean,
-                                  onToggleTheme: () -> Unit, onLogout: () -> Unit) {
+                                  onToggleTheme: () -> Unit, onLogout: () -> Unit, onBlockedUsers: () -> Unit, onPrivacySettings: () -> Unit = {}) {
     var expanded by remember(session) { mutableStateOf(false) }
     val name = session.userName.ifBlank { session.mobileNumber.orEmpty().ifBlank { "User" } }
     Box {
@@ -39,6 +39,8 @@ internal fun DashboardProfileMenu(session: SessionRecord, darkTheme: Boolean,
             HorizontalDivider()
             DropdownMenuItem(text = { Text(if (darkTheme) "Switch to light theme" else "Switch to dark theme") },
                 onClick = { expanded = false; onToggleTheme() })
+            DropdownMenuItem(text = { Text("Privacy PIN / Chat Lock settings") }, onClick = { expanded = false; onPrivacySettings() })
+            DropdownMenuItem(text = { Text("Blocked users") }, onClick = { expanded = false; onBlockedUsers() })
             DropdownMenuItem(text = { Text("Logout", color = MaterialTheme.colorScheme.error) },
                 onClick = { expanded = false; onLogout() })
         }

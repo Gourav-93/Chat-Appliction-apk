@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:usesCleartextTraffic="false">
+        <meta-data android:name="com.example.sandesh.SEND_OTP_ORIGIN" android:value="${sandeshBackendOrigin}" />
+    </application>
+</manifest>
