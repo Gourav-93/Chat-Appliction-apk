@@ -230,6 +230,7 @@ internal class SessionSignalRClient(
         } catch (_: Exception) { false }
     }
 
+    suspend fun authorizePrivacy(token: String): Boolean = token.isNotBlank() && invokeActivity("AuthorizePrivacy", token)
     suspend fun markDelivered(id: Int): Boolean = id > 0 && invokeActivity("MarkDelivered", id)
     suspend fun markPrivateDelivered(token: String): Boolean = token.isNotBlank() && invokeActivity("MarkPrivateDelivered", token)
     suspend fun markRead(id: Int): Boolean = id > 0 && invokeActivity("MarkRead", id)
@@ -485,13 +486,13 @@ internal class SessionSignalRClient(
 
     private fun classifyMutationFailure(failure: Throwable, fallback: String): MessageMutationResult = when {
         failure.containsMessage("privacy_access_required:") ||
-            failure.containsMessage("conversation_unavailable:") ||
-            failure.containsMessage("Unlock Locked Chats") -> MessageMutationResult.Restricted
+                failure.containsMessage("conversation_unavailable:") ||
+                failure.containsMessage("Unlock Locked Chats") -> MessageMutationResult.Restricted
         failure.containsMessage("only your own") || failure.containsMessage("15 minutes") ||
-            failure.containsMessage("48 hours") || failure.containsMessage("Message unavailable") ||
-            failure.containsMessage("Message not found") || failure.containsMessage("text-only") ||
-            failure.containsMessage("contact_blocked:") || failure.containsMessage("changed while") ->
-                MessageMutationResult.Rejected(failure.safeMessage(fallback))
+                failure.containsMessage("48 hours") || failure.containsMessage("Message unavailable") ||
+                failure.containsMessage("Message not found") || failure.containsMessage("text-only") ||
+                failure.containsMessage("contact_blocked:") || failure.containsMessage("changed while") ->
+            MessageMutationResult.Rejected(failure.safeMessage(fallback))
         else -> MessageMutationResult.Unconfirmed(fallback)
     }
 

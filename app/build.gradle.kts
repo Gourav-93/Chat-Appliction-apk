@@ -1,3 +1,4 @@
+// Configures the Android app module, build variants, and dependencies.
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -21,6 +22,7 @@ android {
 
     buildTypes {
         release {
+            manifestPlaceholders["sandeshBackendOrigin"] = providers.gradleProperty("SANDESH_BACKEND_ORIGIN").orElse("").get().trim().trimEnd('/')
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
@@ -33,6 +35,8 @@ android {
     }
     buildFeatures {
         compose = true
+        // Expose BuildConfig.DEBUG for the network diagnostics.
+        buildConfig = true
     }
 }
 

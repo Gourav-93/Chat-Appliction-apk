@@ -94,7 +94,7 @@ internal fun NewChatScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val creatingConversation = state is NewChatUiState.CreatingConversation
+            val creatingConversation = state is NewChatUiState.CreatingConversation || state == NewChatUiState.Inviting
             OutlinedTextField(
                 value = viewModel.mobileNumber,
                 onValueChange = viewModel::updateMobileNumber,
@@ -166,9 +166,19 @@ internal fun NewChatScreen(
                     progress = true,
                     message = stringResource(R.string.new_chat_searching),
                 )
-                NewChatUiState.UserNotFound -> NewChatStatus(
-                    message = stringResource(R.string.new_chat_not_found),
-                )
+                NewChatUiState.UserNotFound -> {
+                    NewChatStatus(message = stringResource(R.string.new_chat_not_found))
+                    if (com.example.sandesh.BuildConfig.DEBUG) {
+                        Button(onClick = { viewModel.invite(session) }) { Text("Invite User") }
+                    }
+                }
+                NewChatUiState.Inviting -> NewChatStatus(progress = true, message = "Preparing invitation...")
+                is NewChatUiState.InvitationPreview -> {
+                    NewChatStatus(message = state.message + if (state.succeeded) " No SMS was sent." else "")
+                    if (!state.succeeded && com.example.sandesh.BuildConfig.DEBUG) {
+                        TextButton(onClick = { viewModel.invite(session) }) { Text("Retry invitation") }
+                    }
+                }
                 is NewChatUiState.UserFound -> UserResultCard(
                     user = state.user,
                     creating = false,

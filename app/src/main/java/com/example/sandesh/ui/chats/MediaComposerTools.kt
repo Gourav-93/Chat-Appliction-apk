@@ -4,10 +4,24 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
+import android.location.Location
+import android.location.LocationListener
+import android.os.Bundle
+import android.os.Looper
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -24,8 +38,8 @@ import kotlinx.coroutines.Job
 
 @Composable
 internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, composer: ComposerState,
-    enabled: Boolean, busy: Boolean, onBusy: (Boolean) -> Unit, authorized: () -> Boolean,
-    onAttachment: (Attachment) -> Unit, onRemove: (String) -> Unit, onLocation: (SharedLocation?) -> Unit) {
+                                enabled: Boolean, busy: Boolean, onBusy: (Boolean) -> Unit, authorized: () -> Boolean,
+                                onAttachment: (Attachment) -> Unit, onRemove: (String) -> Unit, onLocation: (SharedLocation?) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latest by rememberUpdatedState(composer)
@@ -36,14 +50,27 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
     var locationDialog by remember(session, conversationId) { mutableStateOf(false) }
     var lat by remember(session, conversationId) { mutableStateOf("") }
     var lon by remember(session, conversationId) { mutableStateOf("") }
+    val draftPreviews = remember(session, conversationId) { mutableStateMapOf<String, Bitmap>() }
+    LaunchedEffect(composer.attachments.map { it.id }) {
+        val ids = composer.attachments.map { it.id }.toSet()
+        draftPreviews.keys.toList().filterNot { it in ids }.forEach { draftPreviews.remove(it) }
+    }
+    var locationRequest by remember(session, conversationId) { mutableStateOf(0) }
+    var locating by remember(session, conversationId) { mutableStateOf(false) }
+    LaunchedEffect(locationDialog, locationRequest, enabled) {
+        if (!locationDialog || !enabled || locationRequest == 0) return@LaunchedEffect
+        locating = true; error = null
+        try {
+            val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val fix = awaitDeviceLocation(manager)
+            if (fix == null) error = "Location unavailable or timed out. Enable device location and retry."
+            else if (permitted() && allowed) { lat = fix.latitude.toString(); lon = fix.longitude.toString() }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { error = "Unable to access device location." }
+        finally { locating = false }
+    }
     fun useRecentLocation() {
-        val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val fix = runCatching { manager.getProviders(true).mapNotNull { provider ->
-            runCatching { manager.getLastKnownLocation(provider) }.getOrNull()
-        }.filter { (SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) in 0..120_000_000_000L }
-            .maxByOrNull { it.elapsedRealtimeNanos } }.getOrNull()
-        if (fix == null) error = "No recent location fix. Open Maps or enter coordinates manually."
-        else { lat = fix.latitude.toString(); lon = fix.longitude.toString(); error = null }
+        if (!locating && locationDialog && allowed && permitted()) locationRequest++
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         if (grants.values.any { it }) useRecentLocation() else error = "Location permission denied. Enter coordinates manually."
@@ -62,6 +89,11 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                         if (count >= limits.maxAttachments) throw AttachmentFailure("Maximum attachment count reached.")
                         val item = AttachmentClient.upload(context.applicationContext, session, conversationId, uri, limits, limits.maxTotalBytes - total)
                         if (!permitted() || !allowed) break
+                        if (item.isImage) {
+                            val thumbnail = withContext(Dispatchers.IO) { readDraftThumbnail(context.applicationContext, uri) }
+                            if (!permitted() || !allowed) break
+                            if (thumbnail != null) draftPreviews[item.id] = thumbnail
+                        }
                         onAttachment(item); count++; total += item.fileSize
                     }
                 } catch (c: CancellationException) { throw c }
@@ -83,10 +115,34 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
     DisposableEffect(session, conversationId) {
         onDispose { cameraFile?.delete() }
     }
-    LaunchedEffect(enabled) { if (!enabled) { locationDialog = false; job?.cancel() } }
+    LaunchedEffect(enabled) { if (!enabled) { locationDialog = false; job?.cancel(); draftPreviews.clear() } }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+        if (composer.attachments.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("${composer.attachments.size} files · ${composer.attachments.sumOf { it.fileSize } / 1024} KB", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                TextButton(enabled = enabled && !busy && !composer.uncertain, onClick = {
+                    if (!permitted()) return@TextButton
+                    onBusy(true); error = null
+                    job = scope.launch {
+                        try {
+                            for (item in latest.attachments.toList()) {
+                                if (!allowed || !permitted()) break
+                                AttachmentClient.cancel(session, item.id)
+                                if (permitted()) onRemove(item.id)
+                            }
+                        } catch (c: CancellationException) { throw c }
+                        catch (_: Exception) { error = "Some uploads could not be removed. Retry remaining files." }
+                        finally { onBusy(false) }
+                    }
+                }) { Text("Remove all") }
+            }
+        }
         composer.attachments.forEach { item ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                if (enabled && permitted()) draftPreviews[item.id]?.let { preview ->
+                    Image(preview.asImageBitmap(), contentDescription = item.fileName,
+                        modifier = Modifier.size(48.dp).padding(end = 4.dp), contentScale = ContentScale.Crop)
+                }
                 Text(item.fileName, modifier = Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.bodySmall)
                 TextButton(enabled = enabled && !busy && !composer.uncertain, onClick = {
                     if (!permitted()) return@TextButton
@@ -131,7 +187,7 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                 }.onFailure { cameraFile?.delete(); cameraFile = null; error = "Camera unavailable." }
             }) { Text("Camera") }
             TextButton(enabled = enabled && !busy && composer.attachments.isEmpty() && !composer.uncertain, onClick = {
-                lat = composer.location?.latitude?.toString().orEmpty(); lon = composer.location?.longitude?.toString().orEmpty(); locationDialog = true
+                lat = composer.location?.latitude?.toString().orEmpty(); lon = composer.location?.longitude?.toString().orEmpty(); locationRequest = 0; error = null; locationDialog = true
             }) { Text("Location") }
         }
     }
@@ -140,16 +196,58 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
         AlertDialog(onDismissRequest = { locationDialog = false }, title = { Text("Share static location") },
             text = { Column {
                 Text("Confirm coordinates before sharing. This is not live tracking.")
-                TextButton(onClick = {
+                TextButton(enabled = !locating, onClick = {
                     if (context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
                         context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) useRecentLocation()
                     else permission.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
-                }) { Text("Use recent device location") }
+                }) { Text(if (locating) "Finding location…" else "Use current device location") }
+                if (locating) LinearProgressIndicator(Modifier.fillMaxWidth())
                 OutlinedTextField(lat, { lat = it }, label = { Text("Latitude") }, singleLine = true)
                 OutlinedTextField(lon, { lon = it }, label = { Text("Longitude") }, singleLine = true)
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            } }, confirmButton = { TextButton(enabled = point != null && enabled, onClick = {
+            } }, confirmButton = { TextButton(enabled = point != null && enabled && !locating, onClick = {
                 if (permitted()) onLocation(point); locationDialog = false
             }) { Text("Attach location") } }, dismissButton = { TextButton(onClick = { locationDialog = false }) { Text("Cancel") } })
     }
 }
+
+@Suppress("MissingPermission", "DEPRECATION")
+private suspend fun awaitDeviceLocation(manager: LocationManager): Location? {
+    val providers = manager.getProviders(true).filter { it == LocationManager.GPS_PROVIDER || it == LocationManager.NETWORK_PROVIDER }
+    val recent = providers.mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }
+        .filter { (SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) in 0..30_000_000_000L }
+        .maxByOrNull { it.elapsedRealtimeNanos }
+    if (recent != null) return recent
+    return withTimeoutOrNull(15_000L) {
+        suspendCancellableCoroutine<Location?> { continuation ->
+            val listener = object : LocationListener {
+                override fun onLocationChanged(location: Location) {
+                    runCatching { manager.removeUpdates(this) }
+                    if (continuation.isActive) continuation.resume(location)
+                }
+                override fun onProviderEnabled(provider: String) = Unit
+                override fun onProviderDisabled(provider: String) = Unit
+                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+            }
+            var registered = false
+            continuation.invokeOnCancellation { runCatching { manager.removeUpdates(listener) } }
+            for (provider in providers) {
+                if (!continuation.isActive) break
+                if (runCatching { manager.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper()) }.isSuccess) registered = true
+            }
+            if (!registered && continuation.isActive) continuation.resume(null)
+        }
+    }
+}
+
+// Decode only small previews from the user-selected content URI, never write draft images to disk.
+private fun readDraftThumbnail(context: Context, uri: android.net.Uri): Bitmap? = runCatching {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (bounds.outWidth / sample > 160 || bounds.outHeight / sample > 160) sample *= 2
+    context.contentResolver.openInputStream(uri)?.use {
+        BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+}.getOrNull()

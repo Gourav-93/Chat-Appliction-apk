@@ -25,9 +25,10 @@ internal data class ParticipantActivity(val presence: UserPresencePayload? = nul
 internal fun observeParticipantActivity(
     sendOtp: SendOtpViewModel, session: SessionRecord, chat: ChatViewModel,
     selection: ChatSelection, snapshot: ChatActivitySnapshot,
-    connected: Boolean, foreground: Boolean,
+    connected: Boolean, foreground: Boolean, typingAllowed: Boolean = true, privacyAuthorized: Boolean = false,
 ): ParticipantActivity {
-    val enabled = connected && foreground && !selection.isLocked && !chat.history.restricted
+    val enabled = connected && foreground && (!selection.isLocked || privacyAuthorized) && !chat.history.restricted
+    val typingEnabled = enabled && typingAllowed
     var presence by remember(session, selection, snapshot.presenceRevision, enabled) {
         mutableStateOf<UserPresencePayload?>(null)
     }
@@ -42,9 +43,9 @@ internal fun observeParticipantActivity(
     val notice = snapshot.typing[selection.conversationId]?.takeIf {
         it.userId.equals(selection.participantId, true)
     }
-    var typing by remember(session, selection, notice, enabled) { mutableStateOf(false) }
-    LaunchedEffect(session, selection, notice, enabled) {
-        if (enabled && notice?.isTyping == true) {
+    var typing by remember(session, selection, notice, typingEnabled) { mutableStateOf(false) }
+    LaunchedEffect(session, selection, notice, typingEnabled) {
+        if (typingEnabled && notice?.isTyping == true) {
             val remaining = 5_000L - ((System.nanoTime() - notice.receivedAtNanos) / 1_000_000L)
             if (remaining > 0) {
                 typing = true
@@ -68,8 +69,8 @@ internal fun observeParticipantActivity(
     }
 
     // Existing drafts do not broadcast typing until edited. Throttle true and expire on idle.
-    LaunchedEffect(session, selection, enabled) {
-        if (!enabled) return@LaunchedEffect
+    LaunchedEffect(session, selection, typingEnabled) {
+        if (!typingEnabled) return@LaunchedEffect
         var announced = false
         var lastSent = 0L
         try {

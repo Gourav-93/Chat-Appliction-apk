@@ -8,6 +8,7 @@ import android.util.JsonReader
 import android.util.JsonToken
 import android.util.MalformedJsonException
 import com.example.sandesh.R
+import com.example.sandesh.data.conversations.SandeshRequestTrace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -210,12 +211,26 @@ internal class SendOtpClient(
         }
 
     suspend fun validateSession(accessToken: String): SessionValidationResult =
-        withBearerToken(accessToken, onFailure = { it }) {
+        withBearerToken(
+            accessToken,
+            onFailure = { it },
+            traceOperation = SandeshRequestTrace.Operation.SessionValidation
+        ) { trace ->
             withConnection(sessionUri, "GET", accessToken = accessToken) { connection ->
-                when (val status = connection.responseCode) {
+                trace?.awaitingHeaders()
+                val status = connection.responseCode
+                trace?.receivedHeaders(status)
+                when (status) {
                     HttpURLConnection.HTTP_OK -> {
-                        if (readActiveSession(connection)) SessionValidationResult.Active
-                        else SessionValidationResult.MalformedResponse
+                        // JsonReader reads and validates the body together.
+                        trace?.readingBody()
+                        if (readActiveSession(connection, trace)) {
+                            trace?.bodyRead()
+                            SessionValidationResult.Active
+                        } else {
+                            trace?.malformedResponse()
+                            SessionValidationResult.MalformedResponse
+                        }
                     }
                     else -> sessionRequestFailure(status)
                 }
@@ -235,19 +250,28 @@ internal class SendOtpClient(
     private suspend fun <T> withBearerToken(
         accessToken: String,
         onFailure: (SessionRequestFailure) -> T,
-        request: () -> T
+        traceOperation: SandeshRequestTrace.Operation? = null,
+        request: (SandeshRequestTrace?) -> T
     ): T = withContext(Dispatchers.IO) {
         // Reject unsafe header values before the HTTP stack can include them in an exception.
         if (accessToken.isEmpty() || accessToken.any { it !in '!'..'~' }) {
             return@withContext onFailure(SessionRequestFailure.InvalidBearerToken)
         }
         currentCoroutineContext().ensureActive()
+        val trace = traceOperation?.let { SandeshRequestTrace.start(it) }
         try {
-            request()
-        } catch (_: SocketTimeoutException) {
+            request(trace)
+        } catch (exception: SocketTimeoutException) {
+            trace?.failed(exception)
             onFailure(SessionRequestFailure.Timeout)
-        } catch (_: IOException) {
+        } catch (exception: IOException) {
+            trace?.failed(exception)
             onFailure(SessionRequestFailure.ConnectionFailure)
+        } catch (exception: Exception) {
+            trace?.failed(exception)
+            throw exception
+        } finally {
+            trace?.finish()
         }
     }
 
@@ -257,7 +281,10 @@ internal class SendOtpClient(
         else -> SessionRequestFailure.UnexpectedResponse(status)
     }
 
-    private fun readActiveSession(connection: HttpURLConnection): Boolean {
+    private fun readActiveSession(
+        connection: HttpURLConnection,
+        trace: SandeshRequestTrace?
+    ): Boolean {
         return try {
             JsonReader(connection.inputStream.reader(Charsets.UTF_8)).use { reader ->
                 if (reader.peek() != JsonToken.BEGIN_OBJECT) return false
@@ -274,9 +301,11 @@ internal class SendOtpClient(
                 reader.endObject()
                 isActive == true && reader.peek() == JsonToken.END_DOCUMENT
             }
-        } catch (_: MalformedJsonException) {
+        } catch (exception: MalformedJsonException) {
+            trace?.malformedResponse(exception)
             false
-        } catch (_: EOFException) {
+        } catch (exception: EOFException) {
+            trace?.malformedResponse(exception)
             false
         }
     }
