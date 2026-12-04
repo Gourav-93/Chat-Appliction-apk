@@ -1,12 +1,16 @@
 /*
- * CompleteProfileScreen collects the display name and presents registration progress and recovery.
+ * CompleteProfileScreen renders display-name entry, registration progress, and recovery in the light auth theme.
  */
 package com.example.sandesh.ui.auth
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -18,11 +22,18 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -65,24 +76,38 @@ internal fun CompleteProfileScreen(sendOtp: SendOtpViewModel) {
         }
     }
 
+    val colors = MaterialTheme.colorScheme
+    val displayName = stringResource(R.string.login_profile_display_name)
+    val placeholderColor = colors.onBackground.copy(alpha = 0.68f)
+
+    ProfileIcon()
     Text(
         text = stringResource(R.string.login_profile_required_title),
-        modifier = Modifier.fillMaxWidth().padding(bottom = 28.dp).semantics { heading() },
-        color = Color.White,
-        style = MaterialTheme.typography.headlineSmall,
-        fontWeight = FontWeight.Bold,
+        modifier = Modifier.fillMaxWidth().padding(top = 28.dp).semantics { heading() },
+        color = colors.onBackground,
+        style = MaterialTheme.typography.headlineMedium,
+        fontWeight = FontWeight.Medium,
         textAlign = TextAlign.Center
+    )
+    Text(
+        text = stringResource(R.string.login_profile_name_label),
+        modifier = Modifier.fillMaxWidth().padding(top = 36.dp, bottom = 8.dp),
+        color = colors.onBackground,
+        style = MaterialTheme.typography.bodyLarge,
+        fontWeight = FontWeight.Normal,
+        textAlign = TextAlign.Start,
     )
     OutlinedTextField(
         value = sendOtp.profileName,
         onValueChange = sendOtp::updateProfileName,
-        modifier = Modifier.fillMaxWidth().semantics {
+        modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).semantics {
+            contentDescription = displayName
             if (invalidName && feedback != null) error(feedback)
         },
         enabled = !isSubmitting,
         readOnly = restartRequired,
         isError = invalidName,
-        label = { Text(stringResource(R.string.login_profile_display_name)) },
+        placeholder = { Text(displayName, modifier = Modifier.clearAndSetSemantics {}) },
         singleLine = true,
         keyboardOptions = KeyboardOptions(
             capitalization = KeyboardCapitalization.Words,
@@ -91,24 +116,24 @@ internal fun CompleteProfileScreen(sendOtp: SendOtpViewModel) {
         keyboardActions = KeyboardActions(
             onDone = { if (!restartRequired) sendOtp.completeProfile() }
         ),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-            disabledTextColor = Color.White,
-            errorTextColor = Color.White,
-            focusedContainerColor = InputBackground,
-            unfocusedContainerColor = InputBackground,
-            disabledContainerColor = InputBackground,
-            errorContainerColor = InputBackground,
-            cursorColor = FocusBlue,
-            focusedBorderColor = FocusBlue,
-            unfocusedBorderColor = InputBorder,
-            disabledBorderColor = InputBorder,
-            focusedLabelColor = SecondaryText,
-            unfocusedLabelColor = SecondaryText,
-            disabledLabelColor = SecondaryText,
-            errorLabelColor = SecondaryText
+            focusedTextColor = colors.onBackground,
+            unfocusedTextColor = colors.onBackground,
+            disabledTextColor = colors.onBackground,
+            errorTextColor = colors.onBackground,
+            focusedContainerColor = colors.secondary,
+            unfocusedContainerColor = colors.secondary,
+            disabledContainerColor = colors.secondary,
+            errorContainerColor = colors.secondary,
+            cursorColor = colors.primary,
+            focusedBorderColor = colors.primary,
+            unfocusedBorderColor = Color.Transparent,
+            disabledBorderColor = Color.Transparent,
+            focusedPlaceholderColor = placeholderColor,
+            unfocusedPlaceholderColor = placeholderColor,
+            disabledPlaceholderColor = placeholderColor,
+            errorPlaceholderColor = placeholderColor
         )
     )
     Box(modifier = Modifier.semantics(mergeDescendants = true) {
@@ -118,7 +143,7 @@ internal fun CompleteProfileScreen(sendOtp: SendOtpViewModel) {
             Text(
                 text = feedback,
                 modifier = Modifier.padding(top = 8.dp),
-                color = SecondaryText,
+                color = colors.error,
                 style = MaterialTheme.typography.bodyMedium
             )
         }
@@ -129,14 +154,15 @@ internal fun CompleteProfileScreen(sendOtp: SendOtpViewModel) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(top = 24.dp)
-            .heightIn(min = 52.dp)
+            .heightIn(min = 56.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(24.dp),
+        elevation = null,
         colors = ButtonDefaults.buttonColors(
-            containerColor = RoyalBlue,
-            contentColor = Color.White,
-            disabledContainerColor = InputBackground,
-            disabledContentColor = SecondaryText
+            containerColor = colors.primary,
+            contentColor = colors.onPrimary,
+            disabledContainerColor = colors.secondary,
+            disabledContentColor = colors.onBackground
         )
     ) {
         val label = when {
@@ -144,6 +170,39 @@ internal fun CompleteProfileScreen(sendOtp: SendOtpViewModel) {
             isSubmitting -> R.string.login_profile_submitting
             else -> R.string.login_profile_continue
         }
-        Text(stringResource(label), fontWeight = FontWeight.SemiBold)
+        Text(stringResource(label), fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun ProfileIcon() {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .padding(top = 28.dp)
+            .size(96.dp)
+            .background(colors.secondary, CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.size(58.dp)) {
+            val strokeWidth = 2.dp.toPx()
+            drawCircle(
+                color = colors.primary,
+                radius = size.minDimension * 0.18f,
+                center = Offset(center.x, size.height * 0.31f),
+                style = Stroke(strokeWidth)
+            )
+            val shoulders = Path().apply {
+                moveTo(size.width * 0.16f, size.height * 0.84f)
+                lineTo(size.width * 0.16f, size.height * 0.77f)
+                cubicTo(
+                    size.width * 0.16f, size.height * 0.49f,
+                    size.width * 0.84f, size.height * 0.49f,
+                    size.width * 0.84f, size.height * 0.77f
+                )
+                lineTo(size.width * 0.84f, size.height * 0.84f)
+            }
+            drawPath(shoulders, colors.primary, style = Stroke(strokeWidth, cap = StrokeCap.Round))
+        }
     }
 }

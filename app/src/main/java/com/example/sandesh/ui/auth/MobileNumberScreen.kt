@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -65,6 +66,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.sandesh.R
@@ -113,7 +115,7 @@ internal fun MobileNumberScreen(
         if (errorResource == null) sendOtp?.submit("$countryCode$mobileNumber")
     }
 
-    MobileNumberLayout(contentPadding) {
+    LightAuthLayout(contentPadding) {
         val colors = MaterialTheme.colorScheme
         MobileNumberBrand(appName)
         Text(
@@ -196,7 +198,11 @@ internal fun MobileNumberScreen(
 }
 
 @Composable
-private fun MobileNumberLayout(contentPadding: PaddingValues, content: @Composable () -> Unit) {
+internal fun LightAuthLayout(
+    contentPadding: PaddingValues,
+    topPadding: Dp? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
     MaterialTheme(colorScheme = MobileNumberColors) {
         val colors = MaterialTheme.colorScheme
         Box(Modifier.fillMaxSize().background(colors.background)) {
@@ -229,7 +235,7 @@ private fun MobileNumberLayout(contentPadding: PaddingValues, content: @Composab
                     .imePadding(),
                 contentAlignment = Alignment.TopCenter
             ) {
-                val topSpacing = ((maxHeight - 340.dp) * 0.24f).coerceIn(24.dp, 76.dp)
+                val topSpacing = topPadding ?: ((maxHeight - 340.dp) * 0.24f).coerceIn(24.dp, 76.dp)
                 Column(
                     modifier = Modifier
                         .widthIn(max = 448.dp)

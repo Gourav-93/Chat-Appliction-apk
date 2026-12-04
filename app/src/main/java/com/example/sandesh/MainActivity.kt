@@ -30,7 +30,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalContext
 import com.example.sandesh.data.preferences.LocalUiPreferences
@@ -58,7 +57,6 @@ import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.data.auth.SecureSessionStore
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.ui.auth.CardBackground
-import com.example.sandesh.ui.auth.DevelopmentOtpDialog
 import com.example.sandesh.ui.auth.LoginScreenLayout
 import com.example.sandesh.ui.auth.MobileNumberScreen
 import com.example.sandesh.ui.auth.OtpVerificationScreen
@@ -102,33 +100,24 @@ class MainActivity : ComponentActivity() {
         setContent {
             val preferences = remember { LocalUiPreferences(applicationContext) }
             var darkTheme by remember { mutableStateOf(preferences.darkTheme()) }
-            val authenticated = otpFlow?.authenticationState is AuthenticationState.Authenticated
-            // Existing login screens have fixed dark backgrounds; keep their contrast intact.
+            val state = otpFlow?.authenticationState
+            val authenticated = state is AuthenticationState.Authenticated
             val effectiveDark = if (authenticated) darkTheme else true
-            LaunchedEffect(effectiveDark) {
-                val style = if (effectiveDark) SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-                else SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+            val showLightAuth = when (state) {
+                null, is AuthenticationState.Unauthenticated, AuthenticationState.Authenticating -> true
+                else -> false
+            }
+            LaunchedEffect(effectiveDark, showLightAuth) {
+                val style = when {
+                    // Older navigation bars use the dark scrim when dark icons are unavailable.
+                    showLightAuth -> SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
+                    effectiveDark -> defaultSystemBars
+                    else -> SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
                 enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
             }
             SandeshTheme(darkTheme = effectiveDark, dynamicColor = false) {
                 val snackbar = remember { SnackbarHostState() }
-                val state = otpFlow?.authenticationState
-                val showMobileNumber = when {
-                    otpFlow == null -> true
-                    state is AuthenticationState.Unauthenticated || state == AuthenticationState.Authenticating ->
-                        otpFlow.verificationNumber == null
-                    else -> false
-                }
-                if (showMobileNumber) {
-                    DisposableEffect(Unit) {
-                        // Older navigation bars use the dark scrim when dark icons are unavailable.
-                        val loginSystemBars = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
-                        enableEdgeToEdge(statusBarStyle = loginSystemBars, navigationBarStyle = loginSystemBars)
-                        onDispose {
-                            enableEdgeToEdge(statusBarStyle = defaultSystemBars, navigationBarStyle = defaultSystemBars)
-                        }
-                    }
-                }
                 val signedOut = state as? AuthenticationState.Unauthenticated
                 val notice = signedOut?.noticeRes?.let {
                     val message = stringResource(it)
@@ -233,9 +222,6 @@ private fun AuthenticationContent(
                 MobileNumberScreen(contentPadding = padding, sendOtp = sendOtp)
             } else {
                 OtpVerificationScreen(contentPadding = padding, mobileNumber = number, sendOtp = sendOtp)
-                sendOtp.developmentOtp?.let { otp ->
-                    DevelopmentOtpDialog(otp = otp, onDismiss = sendOtp::dismissDevelopmentOtp)
-                }
             }
         }
         AuthenticationState.Restoring -> SessionProgress(padding, R.string.login_session_restoring)
