@@ -1,5 +1,7 @@
+// Defines the Chats dashboard overflow and the conversation contact information dialog.
 package com.example.sandesh.ui.chats
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -9,38 +11,134 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.model.contactDisplayName
+import kotlin.math.cos
+import kotlin.math.sin
 
 @Composable
-internal fun DashboardProfileMenu(session: SessionRecord, darkTheme: Boolean,
-                                  onToggleTheme: () -> Unit, onLogout: () -> Unit) {
-    var expanded by remember(session) { mutableStateOf(false) }
-    val name = session.userName.ifBlank { session.mobileNumber.orEmpty().ifBlank { "User" } }
+internal fun DashboardProfileMenu(
+    session: SessionRecord,
+    darkTheme: Boolean,
+    onToggleTheme: () -> Unit,
+    onLogout: () -> Unit,
+) {
+    var expanded by remember(session) { mutableStateOf(value = false) }
+    val fallbackName = stringResource(R.string.chats_account_fallback)
+    val name = session.userName.ifBlank { session.mobileNumber.orEmpty().ifBlank { fallbackName } }
+    val menuLabel = stringResource(R.string.chats_account_menu)
+    val themeAction = stringResource(if (darkTheme) R.string.chats_use_light_theme else R.string.chats_use_dark_theme)
+    val scheme = MaterialTheme.colorScheme
+    val menuColor = if (darkTheme) scheme.surfaceVariant else Color.White
+    val menuText = if (darkTheme) scheme.onSurface else Color(0xFF102027)
+    val iconColor = LocalContentColor.current
     Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.semantics { contentDescription = "Your profile" }) {
-            Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(36.dp)) {
-                Box(contentAlignment = Alignment.Center) { Text(name.take(1).uppercase(), color = MaterialTheme.colorScheme.onPrimaryContainer) }
+        IconButton(
+            onClick = { expanded = true },
+            modifier = Modifier.size(48.dp).semantics { contentDescription = menuLabel },
+        ) {
+            Canvas(Modifier.size(24.dp)) {
+                repeat(3) { dot ->
+                    drawCircle(iconColor, radius = 1.5.dp.toPx(), center = Offset(center.x, size.height * ((dot + 1) / 4f)))
+                }
             }
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            shape = RoundedCornerShape(16.dp),
+            containerColor = menuColor,
+            tonalElevation = 0.dp,
+            shadowElevation = 4.dp,
+        ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text("Signed in as", style = MaterialTheme.typography.labelSmall)
-                Text(name, style = MaterialTheme.typography.titleMedium)
-                session.mobileNumber?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                Text(stringResource(R.string.chats_signed_in_as), color = menuText, style = MaterialTheme.typography.labelSmall)
+                Text(name, color = menuText, style = MaterialTheme.typography.titleMedium)
+                session.mobileNumber?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = menuText, style = MaterialTheme.typography.bodySmall)
+                }
             }
             HorizontalDivider()
-            DropdownMenuItem(text = { Text(if (darkTheme) "Switch to light theme" else "Switch to dark theme") },
-                onClick = { expanded = false; onToggleTheme() })
-            DropdownMenuItem(text = { Text("Logout", color = MaterialTheme.colorScheme.error) },
-                onClick = { expanded = false; onLogout() })
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.chats_theme), color = menuText) },
+                leadingIcon = {
+                    DashboardMenuIcon(
+                        glyph = if (darkTheme) DashboardMenuGlyph.Sun else DashboardMenuGlyph.Moon,
+                        color = menuText,
+                        modifier = Modifier.semantics { contentDescription = themeAction },
+                    )
+                },
+                onClick = {
+                    expanded = false
+                    onToggleTheme()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.login_logout_action), color = scheme.error) },
+                leadingIcon = { DashboardMenuIcon(DashboardMenuGlyph.Logout, scheme.error) },
+                onClick = {
+                    expanded = false
+                    onLogout()
+                },
+            )
+        }
+    }
+}
+
+private enum class DashboardMenuGlyph { Moon, Sun, Logout }
+
+@Composable
+private fun DashboardMenuIcon(glyph: DashboardMenuGlyph, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier.size(20.dp)) {
+        val unit = size.width / 24f
+        val stroke = 1.8f * unit
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+            drawLine(color, Offset(x1 * unit, y1 * unit), Offset(x2 * unit, y2 * unit), stroke, StrokeCap.Round)
+        }
+        when (glyph) {
+            DashboardMenuGlyph.Moon -> drawPath(
+                Path().apply {
+                    moveTo(20f * unit, 15f * unit)
+                    cubicTo(13f * unit, 18f * unit, 6f * unit, 11f * unit, 9f * unit, 4f * unit)
+                    cubicTo(5f * unit, 5f * unit, 3.5f * unit, 8.6f * unit, 3.5f * unit, 12f * unit)
+                    cubicTo(3.5f * unit, 17f * unit, 7.5f * unit, 20.5f * unit, 12f * unit, 20.5f * unit)
+                    cubicTo(16f * unit, 20.5f * unit, 19f * unit, 17.5f * unit, 20f * unit, 15f * unit)
+                    close()
+                },
+                color,
+            )
+            DashboardMenuGlyph.Sun -> {
+                drawCircle(color, radius = 4.5f * unit, style = Stroke(stroke))
+                repeat(8) { ray ->
+                    val angle = ray * (Math.PI / 4)
+                    val x = cos(angle).toFloat()
+                    val y = sin(angle).toFloat()
+                    line(12f + 7.5f * x, 12f + 7.5f * y, 12f + 10f * x, 12f + 10f * y)
+                }
+            }
+            DashboardMenuGlyph.Logout -> {
+                line(12f, 4f, 5f, 4f)
+                line(5f, 4f, 5f, 20f)
+                line(5f, 20f, 12f, 20f)
+                line(10f, 12f, 21f, 12f)
+                line(17f, 8f, 21f, 12f)
+                line(17f, 16f, 21f, 12f)
+            }
         }
     }
 }

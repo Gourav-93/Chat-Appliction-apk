@@ -1,4 +1,4 @@
-<!-- English copy for Sandesh sign-in, profile setup, and session recovery. -->
+<!-- English copy for Sandesh authentication and chat screens. -->
 <resources>
     <string name="app_name">Sandesh</string>
     <string name="login_phone_number_title">Enter your number</string>
@@ -100,4 +100,32 @@
     <string name="new_chat_unknown_user">Unknown user</string>
     <string name="new_chat_start_action">Chat</string>
     <string name="new_chat_created_not_visible">Conversation created or reused, but it is not visible on this page. It may be archived, locked, or outside the current results.</string>
+    <string name="chats_title">Chats</string>
+    <string name="chats_yesterday">Yesterday</string>
+    <string name="chats_search_action">Search chats</string>
+    <string name="chats_close_search">Close search</string>
+    <string name="chats_search_hint">Search</string>
+    <string name="chats_clear_search">Clear search</string>
+    <string name="chats_search_scope">Searching loaded chats only.</string>
+    <string name="chats_search_more">Search more chats</string>
+    <string name="chats_account_menu">Account and settings</string>
+    <string name="chats_account_fallback">User</string>
+    <string name="chats_signed_in_as">Signed in as</string>
+    <string name="chats_theme">Theme</string>
+    <string name="chats_use_light_theme">Switch to light theme</string>
+    <string name="chats_use_dark_theme">Switch to dark theme</string>
+    <string name="chats_loading">Loading chats&#8230;</string>
+    <string name="chats_loading_more">Loading more chats&#8230;</string>
+    <string name="chats_mixed_page_source">Saved and live chat pages differ. Retry to reload them together.</string>
+    <string name="chats_paging_no_progress">No new chats in the last few results. Retry to look farther.</string>
+    <string name="chats_offline">Offline · Saved chats may be out of date.</string>
+    <string name="chats_empty">No conversations yet.</string>
+    <string name="chats_no_matches">No matching chats in the loaded results.</string>
+    <string name="chats_created_not_visible">Conversation created or reused. It may be archived, locked, or outside the loaded results.</string>
+    <string name="chats_open_conversation">Open chat with %1$s</string>
+    <string name="chats_unread_over_limit">More than 99 unread messages</string>
+    <plurals name="chats_unread_messages">
+        <item quantity="one">%d unread message</item>
+        <item quantity="other">%d unread messages</item>
+    </plurals>
 </resources>
