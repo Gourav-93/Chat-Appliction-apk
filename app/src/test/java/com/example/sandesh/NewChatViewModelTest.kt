@@ -3,6 +3,7 @@ package com.example.sandesh.ui.chats
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.conversations.ConversationCreationResult
 import com.example.sandesh.data.users.UserSearchResult
+import com.example.sandesh.data.users.InvitationResult
 import com.example.sandesh.model.UserSummary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -374,6 +375,24 @@ class NewChatViewModelTest {
         )
     }
 
+    @Test
+    fun invitationPreviewOnlyAfterNoUserFound() {
+        val gateway = FakeGateway()
+        val vm = viewModel(gateway)
+        vm.bind(session)
+        vm.updateMobileNumber("9123456789")
+        vm.invite(session)
+        assertEquals(0, gateway.inviteCalls)
+        vm.search(session)
+        assertEquals(NewChatUiState.UserNotFound, vm.state)
+        vm.invite(session)
+        assertEquals(NewChatUiState.InvitationPreview("Invitation printed in backend terminal.", true), vm.state)
+        assertEquals(1, gateway.inviteCalls)
+        assertEquals(0, gateway.createCalls)
+        vm.invite(session)
+        assertEquals(1, gateway.inviteCalls)
+    }
+
     private fun viewModel(gateway: NewChatGateway): NewChatViewModel =
         NewChatViewModel(
             gateway = gateway,
@@ -388,6 +407,12 @@ class NewChatViewModelTest {
     ) : NewChatGateway {
         var searchCalls = 0
         var createCalls = 0
+        var inviteCalls = 0
+
+        override suspend fun previewInvitation(session: SessionRecord, mobileNumber: String): InvitationResult {
+            inviteCalls++
+            return InvitationResult.Success("Invitation printed in backend terminal.")
+        }
 
         override suspend fun searchUsers(
             session: SessionRecord,

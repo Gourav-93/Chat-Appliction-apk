@@ -29,6 +29,23 @@ class SessionSignalRCoordinatorTest {
     private val ownerB = owner("user-b", "token-b")
 
     @Test
+    fun localConversationActionInvalidatesOnlyCurrentOwner() = runBlocking {
+        val coordinator = coordinator(FakeConnectionFactory())
+        try {
+            coordinator.bind(ownerA)
+            awaitState(coordinator, SessionSignalRConnectionState.Connected)
+            val initial = coordinator.contentRevision.value
+            coordinator.invalidateAfterConversationAction(ownerB)
+            assertEquals(initial, coordinator.contentRevision.value)
+            coordinator.invalidateAfterConversationAction(ownerA)
+            assertEquals(initial.version + 1, coordinator.contentRevision.value.version)
+            assertEquals(initial.sensitiveVersion + 1, coordinator.contentRevision.value.sensitiveVersion)
+        } finally {
+            coordinator.shutdown()
+        }
+    }
+
+    @Test
     fun bind_sameOwner_preventsDuplicateConnection() = runBlocking {
         val factory = FakeConnectionFactory()
         val coordinator = coordinator(factory)

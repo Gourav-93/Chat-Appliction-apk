@@ -1,5 +1,5 @@
 /*
- * ConversationClient loads the normal conversation list and starts new conversations.
+ * ConversationClient loads public conversation sections and manages conversations.
  */
 package com.example.sandesh.data.conversations
 
@@ -46,8 +46,11 @@ internal object ConversationClient {
 
     suspend fun getConversations(
         session: SessionRecord,
-        pageNumber: Int = 1
+        pageNumber: Int = 1,
+        section: ConversationSection = ConversationSection.Normal,
     ): ConversationResult = withContext(Dispatchers.IO) {
+        val privacy = com.example.sandesh.data.privacy.PrivacyMemory.get(session)
+        if (section == ConversationSection.Locked && privacy == null) return@withContext ConversationResult.Failure("Privacy access required.", accessDenied = true)
         val trace = SandeshRequestTrace.start(SandeshRequestTrace.Operation.Conversations)
 
         try {
@@ -57,7 +60,7 @@ internal object ConversationClient {
 
             val url = URL(
                 "$backendOrigin/api/conversations" +
-                        "?section=normal" +
+                        "?section=${section.wireName}" +
                         "&pageNumber=$pageNumber" +
                         "&pageSize=$PAGE_SIZE"
             )
@@ -84,6 +87,7 @@ internal object ConversationClient {
                     "Bearer ${session.token}"
                 )
 
+                if (section == ConversationSection.Locked) connection.setRequestProperty("X-Privacy-Token", privacy!!.token)
                 trace?.awaitingHeaders()
                 val status = connection.responseCode
                 trace?.receivedHeaders(status)
@@ -114,9 +118,8 @@ internal object ConversationClient {
                             val isArchived =
                                 item.getBoolean("isArchived")
 
-                            // Normal dashboard must not expose
-                            // locked or archived conversations.
-                            if (isLocked || isArchived) {
+                            // Never expose locked chats or rows from the wrong section.
+                            if (!section.accepts(isLocked, isArchived)) {
                                 throw JSONException(
                                     "Unexpected conversation section"
                                 )
@@ -212,25 +215,66 @@ internal object ConversationClient {
         }
     }
 
+    suspend fun performAction(
+        session: SessionRecord,
+        conversationId: Int,
+        action: ConversationAction,
+    ): ConversationActionResult = withContext(Dispatchers.IO) {
+        if (conversationId <= 0) return@withContext ConversationActionResult.Failure("Invalid conversation.")
+        try {
+            val connection = (URL(session.backendOrigin.trimEnd('/') + action.path(conversationId))
+                .openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
+                requestMethod = action.method
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Authorization", "Bearer ${session.token}")
+                com.example.sandesh.data.privacy.PrivacyMemory.get(session)?.let { setRequestProperty("X-Privacy-Token", it.token) }
+            }
+            try {
+                // These controller actions take no JSON body.
+                if (action.method == "POST" || action.method == "PUT") {
+                    connection.doOutput = true
+                    connection.setFixedLengthStreamingMode(0)
+                    connection.outputStream.use { }
+                }
+                when (val status = connection.responseCode) {
+                    200, 204 -> ConversationActionResult.Success
+                    401 -> ConversationActionResult.Unauthorized
+                    403, 404 -> ConversationActionResult.Failure("This chat is no longer available or requires privacy access.")
+                    429 -> ConversationActionResult.Failure("Too many requests. Please try again later.")
+                    in 500..599 -> ConversationActionResult.Failure("Server error ($status). Refresh to check whether the action was applied.")
+                    else -> ConversationActionResult.Failure("Unable to update chat. HTTP $status")
+                }
+            } finally {
+                connection.disconnect()
+            }
+        } catch (_: IOException) {
+            ConversationActionResult.Failure("Connection interrupted. Refresh to check whether the action was applied.")
+        }
+    }
+
     suspend fun createConversation(
         session: SessionRecord,
         receiverId: String,
     ): ConversationCreationResult = withContext(Dispatchers.IO) {
         try {
             val connection = (
-                URL("${session.backendOrigin.trimEnd('/')}/api/conversations")
-                    .openConnection(Proxy.NO_PROXY) as HttpURLConnection
-                ).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 15_000
-                instanceFollowRedirects = false
-                useCaches = false
-                doOutput = true
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("Authorization", "Bearer ${session.token}")
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            }
+                    URL("${session.backendOrigin.trimEnd('/')}/api/conversations")
+                        .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                    ).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 15_000
+                    readTimeout = 15_000
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    doOutput = true
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Authorization", "Bearer ${session.token}")
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
             try {
                 val request = JSONObject().put("receiverId", receiverId).toString()
                 connection.outputStream.use {
@@ -441,7 +485,7 @@ internal class SandeshRequestTrace private constructor(private val operation: Op
         Log.d(
             Tag,
             "operation=${operation.label} requestId=$requestId event=$event phase=${phase.label} " +
-                "tMs=$now elapsedMs=${now - startedAt} status=${status ?: "-"}$details"
+                    "tMs=$now elapsedMs=${now - startedAt} status=${status ?: "-"}$details"
         )
     }
 

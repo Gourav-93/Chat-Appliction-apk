@@ -20,7 +20,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 internal data class AttachmentCapabilities(val enabled: Boolean, val maxImageBytes: Long, val maxDocumentBytes: Long,
-    val maxAttachments: Int, val maxTotalBytes: Long)
+                                           val maxAttachments: Int, val maxTotalBytes: Long)
 internal class AttachmentFailure(message: String) : IOException(message)
 internal object AttachmentClient {
     private const val LocalMax = 25L * 1024 * 1024
@@ -40,6 +40,7 @@ internal object AttachmentClient {
         if (session.expiresAtMillis <= System.currentTimeMillis()) throw AttachmentFailure("Session expired.")
         return Request.Builder().url(origin.newBuilder().addPathSegments("api/attachments/$suffix").build())
             .header("Authorization", "Bearer ${session.token}").header("Cache-Control", "no-store")
+            .apply { com.example.sandesh.data.privacy.PrivacyMemory.get(session)?.let { header("X-Privacy-Token", it.token) } }
     }
     private suspend fun <T> execute(request: Request, parse: (Response) -> T): T =
         suspendCancellableCoroutine { continuation ->
@@ -91,7 +92,7 @@ internal object AttachmentClient {
         }
     }
     suspend fun upload(context: Context, session: SessionRecord, conversationId: Int, uri: Uri,
-        limits: AttachmentCapabilities, remainingBytes: Long): Attachment = withContext(Dispatchers.IO) {
+                       limits: AttachmentCapabilities, remainingBytes: Long): Attachment = withContext(Dispatchers.IO) {
         if (!limits.enabled || conversationId <= 0 || uri.scheme != "content") throw AttachmentFailure("Attachment uploads unavailable.")
         val resolver = context.contentResolver
         val original = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->

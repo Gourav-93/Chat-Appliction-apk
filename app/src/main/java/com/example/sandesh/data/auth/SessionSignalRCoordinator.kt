@@ -75,6 +75,7 @@ internal interface SessionSignalRConnection {
     // Default implementations preserve existing test fakes.
     fun setContentListener(listener: (Boolean) -> Unit) = Unit
     fun setActivityListener(listener: (ChatActivityEvent) -> Unit) = Unit
+    suspend fun authorizePrivacy(token: String): Boolean = false
     suspend fun markDelivered(id: Int): Boolean = false
     suspend fun markPrivateDelivered(token: String): Boolean = false
     suspend fun markRead(id: Int): Boolean = false
@@ -88,7 +89,7 @@ internal interface SessionSignalRConnection {
         sendTextMessage(conversationId, text, clientMessageId)
     } else MessageSendResult.Disconnected
     suspend fun sendMediaMessage(conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?,
-        attachmentIds: List<String>, location: SharedLocation?): MessageSendResult = MessageSendResult.Disconnected
+                                 attachmentIds: List<String>, location: SharedLocation?): MessageSendResult = MessageSendResult.Disconnected
     suspend fun editMessage(messageId: Int, text: String): MessageMutationResult = MessageMutationResult.Disconnected
     suspend fun deleteMessage(messageId: Int, forEveryone: Boolean): MessageMutationResult = MessageMutationResult.Disconnected
     suspend fun close()
@@ -126,6 +127,7 @@ private object DefaultSessionSignalRConnectionFactory : SessionSignalRConnection
 
             override fun setContentListener(listener: (Boolean) -> Unit) = client.setContentListener(listener)
             override fun setActivityListener(listener: (ChatActivityEvent) -> Unit) = client.setActivityListener(listener)
+            override suspend fun authorizePrivacy(token: String) = client.authorizePrivacy(token)
             override suspend fun markDelivered(id: Int) = client.markDelivered(id)
             override suspend fun markPrivateDelivered(token: String) = client.markPrivateDelivered(token)
             override suspend fun markRead(id: Int) = client.markRead(id)
@@ -138,7 +140,7 @@ private object DefaultSessionSignalRConnectionFactory : SessionSignalRConnection
                 conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?
             ) = client.sendTextMessage(conversationId, text, clientMessageId, replyToMessageId)
             override suspend fun sendMediaMessage(conversationId: Int, text: String, clientMessageId: UUID, replyToMessageId: Int?,
-                attachmentIds: List<String>, location: SharedLocation?) =
+                                                  attachmentIds: List<String>, location: SharedLocation?) =
                 client.sendTextMessage(conversationId, text, clientMessageId, replyToMessageId, attachmentIds, location)
             override suspend fun editMessage(messageId: Int, text: String) = client.editMessage(messageId, text)
             override suspend fun deleteMessage(messageId: Int, forEveryone: Boolean) =
@@ -331,6 +333,11 @@ internal class SessionSignalRCoordinator(
             }
         }
 
+    suspend fun authorizePrivacy(expectedOwner: SessionSignalROwner, token: String): Boolean {
+        val connection = currentConnection(expectedOwner) ?: return false
+        return connection.authorizePrivacy(token) && currentConnection(expectedOwner) === connection
+    }
+
     suspend fun markRead(expectedOwner: SessionSignalROwner, id: Int): Boolean {
         val connection = currentConnection(expectedOwner) ?: return false
         val result = connection.markRead(id)
@@ -347,6 +354,12 @@ internal class SessionSignalRCoordinator(
         val connection = currentConnection(expectedOwner) ?: return null
         val result = connection.getPresence(userId)
         return result.takeIf { currentConnection(expectedOwner) === connection }
+    }
+
+    fun invalidateAfterConversationAction(expectedOwner: SessionSignalROwner) {
+        synchronized(lifecycleLock) {
+            if (owner?.matches(expectedOwner) == true) invalidateContent(sensitive = true)
+        }
     }
 
     private sealed interface Delivery {

@@ -37,6 +37,8 @@ internal fun DashboardProfileMenu(
     darkTheme: Boolean,
     onToggleTheme: () -> Unit,
     onLogout: () -> Unit,
+    onBlockedUsers: () -> Unit,
+    onPrivacySettings: () -> Unit = {},
 ) {
     var expanded by remember(session) { mutableStateOf(value = false) }
     val fallbackName = stringResource(R.string.chats_account_fallback)
@@ -46,15 +48,14 @@ internal fun DashboardProfileMenu(
     val scheme = MaterialTheme.colorScheme
     val menuColor = if (darkTheme) scheme.surfaceVariant else Color.White
     val menuText = if (darkTheme) scheme.onSurface else Color(0xFF102027)
-    val iconColor = LocalContentColor.current
     Box {
         IconButton(
             onClick = { expanded = true },
             modifier = Modifier.size(48.dp).semantics { contentDescription = menuLabel },
         ) {
-            Canvas(Modifier.size(24.dp)) {
-                repeat(3) { dot ->
-                    drawCircle(iconColor, radius = 1.5.dp.toPx(), center = Offset(center.x, size.height * ((dot + 1) / 4f)))
+            Surface(shape = CircleShape, color = scheme.primaryContainer, modifier = Modifier.size(36.dp)) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(name.take(1).uppercase(), color = scheme.onPrimaryContainer)
                 }
             }
         }
@@ -86,6 +87,20 @@ internal fun DashboardProfileMenu(
                 onClick = {
                     expanded = false
                     onToggleTheme()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Privacy PIN / Chat Lock settings", color = menuText) },
+                onClick = {
+                    expanded = false
+                    onPrivacySettings()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Blocked users", color = menuText) },
+                onClick = {
+                    expanded = false
+                    onBlockedUsers()
                 },
             )
             DropdownMenuItem(
