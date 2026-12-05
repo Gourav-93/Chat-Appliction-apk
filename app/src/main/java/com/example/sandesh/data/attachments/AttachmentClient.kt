@@ -91,6 +91,42 @@ internal object AttachmentClient {
                 j.getInt("maxAttachments"), j.getLong("maxTotalBytes"))
         }
     }
+    suspend fun inspect(context: Context, uri: Uri, limits: AttachmentCapabilities,
+                        currentCount: Int, currentBytes: Long): AttachmentDraft = withContext(Dispatchers.IO) {
+        if (!limits.enabled || uri.scheme != "content") throw AttachmentFailure("Attachments are unavailable.")
+        if (currentCount >= limits.maxAttachments) throw AttachmentFailure("Maximum attachment count reached.")
+        val resolver = context.contentResolver
+        val metadata = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (!cursor.moveToFirst()) null else {
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                Pair(if (nameIndex >= 0) cursor.getString(nameIndex) else null,
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else null)
+            }
+        } ?: throw AttachmentFailure("Selected file is unavailable.")
+        val original = metadata.first ?: throw AttachmentFailure("File name unavailable.")
+        val name = original.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[\\p{Cntrl}]"), "_").take(180)
+        val mime = types[name.substringAfterLast('.', "").lowercase(Locale.ROOT)]
+            ?: throw AttachmentFailure("$name: unsupported file type.")
+        val providerMime = resolver.getType(uri)?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+        if (providerMime != null && providerMime != mime) throw AttachmentFailure("$name: unsupported file type.")
+        val size = metadata.second ?: resolver.openAssetFileDescriptor(uri, "r")?.use { it.length.takeIf { value -> value >= 0 } }
+            ?: throw AttachmentFailure("$name: file size unavailable.")
+        if (size <= 0) throw AttachmentFailure("$name is empty.")
+        val perFile = if (mime.startsWith("image/")) limits.maxImageBytes else limits.maxDocumentBytes
+        if (size > minOf(LocalMax, perFile)) throw AttachmentFailure("$name exceeds the file size limit.")
+        if (currentBytes + size > limits.maxTotalBytes) throw AttachmentFailure("Combined attachment size limit reached.")
+        val normalized = uri.normalizeScheme().toString()
+        AttachmentDraft(
+            key = "$name:$size:$normalized", uri = normalized, fileName = name,
+            contentType = mime, fileSize = size, isImage = mime.startsWith("image/")
+        )
+    }
+
+    suspend fun upload(context: Context, session: SessionRecord, conversationId: Int, draft: AttachmentDraft,
+                       limits: AttachmentCapabilities, remainingBytes: Long): Attachment =
+        upload(context, session, conversationId, draft.localUri, limits, remainingBytes)
+
     suspend fun upload(context: Context, session: SessionRecord, conversationId: Int, uri: Uri,
                        limits: AttachmentCapabilities, remainingBytes: Long): Attachment = withContext(Dispatchers.IO) {
         if (!limits.enabled || conversationId <= 0 || uri.scheme != "content") throw AttachmentFailure("Attachment uploads unavailable.")

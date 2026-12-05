@@ -893,6 +893,12 @@ internal class SendOtpViewModel(
         return signalRCoordinator.markRead(owner, id)
     }
 
+    suspend fun retryDeliveryReceipts(session: SessionRecord): Boolean {
+        if (!chatForeground) return false
+        val owner = currentActivityOwner(session) ?: return false
+        return signalRCoordinator.retryDeliveryReceipts(owner)
+    }
+
     suspend fun sendTyping(session: SessionRecord, id: Int, typing: Boolean): Boolean {
         if (typing && !chatForeground) return false
         val owner = currentActivityOwner(session) ?: return false

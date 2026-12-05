@@ -168,14 +168,14 @@ internal fun NewChatScreen(
                 )
                 NewChatUiState.UserNotFound -> {
                     NewChatStatus(message = stringResource(R.string.new_chat_not_found))
-                    if (com.example.sandesh.BuildConfig.DEBUG) {
+                    if (invitationPreviewEnabled()) {
                         Button(onClick = { viewModel.invite(session) }) { Text("Invite User") }
                     }
                 }
                 NewChatUiState.Inviting -> NewChatStatus(progress = true, message = "Preparing invitation...")
                 is NewChatUiState.InvitationPreview -> {
                     NewChatStatus(message = state.message + if (state.succeeded) " No SMS was sent." else "")
-                    if (!state.succeeded && com.example.sandesh.BuildConfig.DEBUG) {
+                    if (!state.succeeded && invitationPreviewEnabled()) {
                         TextButton(onClick = { viewModel.invite(session) }) { Text("Retry invitation") }
                     }
                 }

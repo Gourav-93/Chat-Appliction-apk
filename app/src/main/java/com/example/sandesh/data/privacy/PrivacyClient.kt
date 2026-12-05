@@ -18,6 +18,16 @@ internal class PrivacyGrant(val token: String, val deadline: Long) {
     override fun toString() = "PrivacyGrant(<redacted>)"
 }
 
+internal class PrivacyRenewalFence(
+    private val owner: SessionRecord,
+    private val privacyToken: String,
+) {
+    fun accepts(currentOwner: SessionRecord?, currentGrant: PrivacyGrant?, foreground: Boolean): Boolean =
+        foreground && currentOwner === owner && currentGrant?.token == privacyToken && currentGrant.valid()
+
+    override fun toString() = "PrivacyRenewalFence(<redacted>)"
+}
+
 // Memory only. Never persist a capability or use one for another login.
 internal object PrivacyMemory {
     private var owner: SessionRecord? = null

@@ -30,7 +30,8 @@ import androidx.compose.ui.unit.dp
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.attachments.AttachmentClient
 import com.example.sandesh.data.attachments.AttachmentFailure
-import com.example.sandesh.model.Attachment
+import com.example.sandesh.data.attachments.AttachmentDraft
+import com.example.sandesh.data.attachments.AttachmentDraftStatus
 import com.example.sandesh.model.SharedLocation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -39,7 +40,7 @@ import kotlinx.coroutines.Job
 @Composable
 internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, composer: ComposerState,
                                 enabled: Boolean, busy: Boolean, onBusy: (Boolean) -> Unit, authorized: () -> Boolean,
-                                onAttachment: (Attachment) -> Unit, onRemove: (String) -> Unit, onLocation: (SharedLocation?) -> Unit) {
+                                onAttachment: (AttachmentDraft) -> Unit, onRemove: (String) -> Unit, onLocation: (SharedLocation?) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latest by rememberUpdatedState(composer)
@@ -51,9 +52,15 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
     var lat by remember(session, conversationId) { mutableStateOf("") }
     var lon by remember(session, conversationId) { mutableStateOf("") }
     val draftPreviews = remember(session, conversationId) { mutableStateMapOf<String, Bitmap>() }
-    LaunchedEffect(composer.attachments.map { it.id }) {
-        val ids = composer.attachments.map { it.id }.toSet()
-        draftPreviews.keys.toList().filterNot { it in ids }.forEach { draftPreviews.remove(it) }
+    LaunchedEffect(composer.attachments.map { it.key }) {
+        val keys = composer.attachments.map { it.key }.toSet()
+        draftPreviews.keys.toList().filterNot { it in keys }.forEach { draftPreviews.remove(it) }
+        val retainedUris = composer.attachments.map { it.uri }
+        withContext(Dispatchers.IO) {
+            java.io.File(context.cacheDir, "phase7-camera").listFiles()
+                ?.filter { file -> file.name.startsWith("capture-") && retainedUris.none { it.contains(file.name) } }
+                ?.forEach { it.delete() }
+        }
     }
     var locationRequest by remember(session, conversationId) { mutableStateOf(0) }
     var locating by remember(session, conversationId) { mutableStateOf(false) }
@@ -75,83 +82,93 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         if (grants.values.any { it }) useRecentLocation() else error = "Location permission denied. Enter coordinates manually."
     }
-    fun uploadSelected(uris: List<android.net.Uri>, cleanup: () -> Unit = {}) {
-        if (uris.isNotEmpty() && allowed && permitted() && !latest.sending && !latest.uncertain && job?.isActive != true) {
-            onBusy(true); error = null
-            job = scope.launch {
-                try {
-                    val limits = AttachmentClient.capabilities(session)
-                    if (!limits.enabled) throw AttachmentFailure("Attachments are disabled on the backend.")
-                    var count = latest.attachments.size
-                    var total = latest.attachments.sumOf { it.fileSize }
-                    for (uri in uris.distinct()) {
-                        if (!permitted() || !allowed) break
-                        if (count >= limits.maxAttachments) throw AttachmentFailure("Maximum attachment count reached.")
-                        val item = AttachmentClient.upload(context.applicationContext, session, conversationId, uri, limits, limits.maxTotalBytes - total)
-                        if (!permitted() || !allowed) break
-                        if (item.isImage) {
-                            val thumbnail = withContext(Dispatchers.IO) { readDraftThumbnail(context.applicationContext, uri) }
-                            if (!permitted() || !allowed) break
-                            if (thumbnail != null) draftPreviews[item.id] = thumbnail
-                        }
-                        onAttachment(item); count++; total += item.fileSize
+    fun selectFiles(uris: List<android.net.Uri>) {
+        if (uris.isEmpty() || !allowed || !permitted() || latest.sending || latest.uncertain || job?.isActive == true) return
+        onBusy(true); error = null
+        job = scope.launch {
+            try {
+                val limits = AttachmentClient.capabilities(session)
+                if (!limits.enabled) throw AttachmentFailure("Attachments are disabled on the backend.")
+                var count = latest.attachments.size
+                var total = latest.attachments.sumOf { it.fileSize }
+                val keys = latest.attachments.mapTo(mutableSetOf()) { it.key }
+                for (uri in uris.distinctBy { it.normalizeScheme().toString() }) {
+                    if (!permitted() || !allowed) break
+                    val item = AttachmentClient.inspect(context.applicationContext, uri, limits, count, total)
+                    if (!keys.add(item.key)) {
+                        error = "${item.fileName} is already selected."
+                        continue
                     }
-                } catch (c: CancellationException) { throw c }
-                catch (e: Exception) { error = (e as? AttachmentFailure)?.message ?: "Upload failed. Check backend and try again." }
-                finally { cleanup(); onBusy(false) }
-            }
-        } else cleanup()
+                    if (item.isImage) {
+                        val thumbnail = withContext(Dispatchers.IO) { readDraftThumbnail(context.applicationContext, uri) }
+                        if (!permitted() || !allowed) break
+                        if (thumbnail != null) draftPreviews[item.key] = thumbnail
+                    }
+                    onAttachment(item)
+                    count++
+                    total += item.fileSize
+                }
+            } catch (c: CancellationException) { throw c }
+            catch (e: Exception) { error = (e as? AttachmentFailure)?.message ?: "Unable to select this file." }
+            finally { onBusy(false) }
+        }
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> uploadSelected(uris) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        uris.forEach { uri ->
+            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+        selectFiles(uris)
+    }
     var cameraFile by remember(session, conversationId) { mutableStateOf<java.io.File?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         val file = cameraFile
         cameraFile = null
         if (success && file != null && file.exists() && file.length() > 0 && allowed && permitted()) {
             val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".mediafiles", file)
-            uploadSelected(listOf(uri)) { file.delete() }
+            selectFiles(listOf(uri))
         } else file?.delete()
     }
-    DisposableEffect(session, conversationId) {
-        onDispose { cameraFile?.delete() }
-    }
-    LaunchedEffect(enabled) { if (!enabled) { locationDialog = false; job?.cancel(); draftPreviews.clear() } }
+    LaunchedEffect(enabled) { if (!enabled) { locationDialog = false; job?.cancel() } }
     Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
         if (composer.attachments.isNotEmpty()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${composer.attachments.size} files · ${composer.attachments.sumOf { it.fileSize } / 1024} KB", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 TextButton(enabled = enabled && !busy && !composer.uncertain, onClick = {
                     if (!permitted()) return@TextButton
-                    onBusy(true); error = null
-                    job = scope.launch {
-                        try {
-                            for (item in latest.attachments.toList()) {
-                                if (!allowed || !permitted()) break
-                                AttachmentClient.cancel(session, item.id)
-                                if (permitted()) onRemove(item.id)
-                            }
-                        } catch (c: CancellationException) { throw c }
-                        catch (_: Exception) { error = "Some uploads could not be removed. Retry remaining files." }
-                        finally { onBusy(false) }
-                    }
+                    latest.attachments.forEach { onRemove(it.key) }
+                    draftPreviews.clear()
+                    error = null
                 }) { Text("Remove all") }
             }
         }
         composer.attachments.forEach { item ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                if (enabled && permitted()) draftPreviews[item.id]?.let { preview ->
+                if (enabled && permitted()) draftPreviews[item.key]?.let { preview ->
                     Image(preview.asImageBitmap(), contentDescription = item.fileName,
                         modifier = Modifier.size(48.dp).padding(end = 4.dp), contentScale = ContentScale.Crop)
                 }
-                Text(item.fileName, modifier = Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                Column(Modifier.weight(1f)) {
+                    Text(item.fileName, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                    if (item.status != AttachmentDraftStatus.Selected) {
+                        Text(
+                            item.error ?: item.status.name.replaceFirstChar { it.lowercase() },
+                            color = if (item.status == AttachmentDraftStatus.Failed) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
                 TextButton(enabled = enabled && !busy && !composer.uncertain, onClick = {
                     if (!permitted()) return@TextButton
-                    onBusy(true); error = null
-                    job = scope.launch {
-                        try { AttachmentClient.cancel(session, item.id); if (permitted()) onRemove(item.id) }
-                        catch (c: CancellationException) { throw c }
-                        catch (_: Exception) { error = "Unable to cancel upload. Retry or discard the draft." }
-                        finally { onBusy(false) }
+                    val uploadedId = item.uploaded?.id
+                    onRemove(item.key)
+                    draftPreviews.remove(item.key)
+                    if (uploadedId != null) {
+                        job = scope.launch {
+                            try { AttachmentClient.cancel(session, uploadedId) }
+                            catch (c: CancellationException) { throw c }
+                            catch (_: Exception) { Unit }
+                        }
                     }
                 }) { Text("Remove") }
             }
@@ -180,7 +197,10 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                 runCatching {
                     val directory = java.io.File(context.cacheDir, "phase7-camera").apply { mkdirs() }
                     // Remove abandoned captures from previous process sessions.
-                    directory.listFiles()?.filter { it.name.startsWith("capture-") }?.forEach { it.delete() }
+                    val retainedUris = latest.attachments.map { it.uri }
+                    directory.listFiles()?.filter { file ->
+                        file.name.startsWith("capture-") && retainedUris.none { it.contains(file.name) }
+                    }?.forEach { it.delete() }
                     val file = java.io.File.createTempFile("capture-", ".jpg", directory)
                     cameraFile = file
                     camera.launch(androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".mediafiles", file))

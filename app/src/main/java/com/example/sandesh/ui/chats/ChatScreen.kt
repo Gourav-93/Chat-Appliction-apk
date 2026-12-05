@@ -46,6 +46,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
@@ -72,10 +75,19 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
 
+internal fun shouldAutoLoadOlder(
+    firstVisibleItemIndex: Int,
+    initialScrollComplete: Boolean,
+    hasMore: Boolean,
+    loading: Boolean,
+    error: String?,
+): Boolean = initialScrollComplete && firstVisibleItemIndex <= 2 && hasMore && !loading && error == null
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatScreen(
     contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
     session: SessionRecord,
     selection: ChatSelection,
     blockControl: ChatBlockControl,
@@ -103,7 +115,7 @@ internal fun ChatScreen(
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
     mediaAuthorized: () -> Boolean,
-    onAttachment: (com.example.sandesh.model.Attachment) -> Unit,
+    onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onLocation: (com.example.sandesh.model.SharedLocation?) -> Unit,
     privacyAuthorized: Boolean = false,
@@ -150,6 +162,8 @@ internal fun ChatScreen(
     val previousIdState = if (selection.isLocked) remember(selection.conversationId) { mutableStateOf<Int?>(null) }
     else rememberSaveable(selection.conversationId) { mutableStateOf<Int?>(null) }
     var previousLastId by previousIdState
+    var pendingJumpId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
+    var highlightedMessageId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(history.messages.lastOrNull()?.id, history.isLoading) {
         val last = history.messages.lastOrNull()
@@ -172,9 +186,47 @@ internal fun ChatScreen(
 
     fun jumpToMessage(id: Int) {
         val index = history.messages.indexOfFirst { it.id == id }
-        if (index < 0) return
+        if (index < 0) {
+            if (history.hasMore && !history.isLoadingOlder) {
+                pendingJumpId = id
+                onLoadOlder()
+            } else {
+                android.widget.Toast.makeText(context, "Original message is unavailable.", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) + (if (history.error != null) 1 else 0)
-        coroutineScope.launch { listState.animateScrollToItem(prefix + index) }
+        coroutineScope.launch {
+            listState.animateScrollToItem(prefix + index)
+            highlightedMessageId = id
+            delay(1_400L)
+            if (highlightedMessageId == id) highlightedMessageId = null
+        }
+    }
+
+    LaunchedEffect(history.messages.map { it.id }, history.hasMore, history.isLoadingOlder, pendingJumpId) {
+        val target = pendingJumpId ?: return@LaunchedEffect
+        if (history.messages.any { it.id == target }) {
+            pendingJumpId = null
+            jumpToMessage(target)
+        } else if (history.hasMore && !history.isLoadingOlder && history.error == null) {
+            onLoadOlder()
+        } else if (!history.hasMore && !history.isLoadingOlder) {
+            pendingJumpId = null
+            android.widget.Toast.makeText(context, "Original message is unavailable.", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(listState, history.hasMore, history.isLoadingOlder, history.isLoading, initialScrollComplete) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { first ->
+                if (shouldAutoLoadOlder(
+                        first, initialScrollComplete, history.hasMore,
+                        history.isLoadingOlder || history.isLoading, history.error,
+                    )
+                ) onLoadOlder()
+            }
     }
     if (showContactInfo && canShowContactInfo) {
         ContactDetailsDialog(selection, contactAlias, session, history, connected, mediaAuthorized,
@@ -189,13 +241,14 @@ internal fun ChatScreen(
             onBlock = { showContactInfo = false; blockControl.pending = blockControl.blocked != true })
     }
     Scaffold(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .padding(contentPadding)
             .navigationBarsPadding()
             .imePadding(),
         topBar = {
-            TopAppBar(
+            Column {
+                TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.clickable(enabled = canShowContactInfo, onClickLabel = "Open contact info") { showContactInfo = true }) {
@@ -252,6 +305,23 @@ internal fun ChatScreen(
                     }
                 },
             )
+            participantActivity.error?.takeIf { connected && !history.fromCache }?.let { error ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        error,
+                        modifier = Modifier.weight(1f),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = participantActivity.retry) {
+                        Text("Retry activity updates")
+                    }
+                }
+            }
+            }
         },
         bottomBar = {
             if (!history.restricted && (!selection.isLocked || privacyAuthorized)) {
@@ -354,16 +424,13 @@ internal fun ChatScreen(
                             }
                             MessageBubble(
                                 message = message,
+                                highlighted = highlightedMessageId == message.id,
                                 receipt = receipts[message.id],
                                 outgoing = message.senderId.equals(currentUserId, ignoreCase = true),
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
                                 onReplyClick = message.replyToMessageId?.let { replyId ->
-                                    val targetIndex = history.messages.indexOfFirst { it.id == replyId }
-                                    ({
-                                        if (targetIndex >= 0) jumpToMessage(replyId)
-                                        else android.widget.Toast.makeText(context, "Original message is not on the loaded pages.", android.widget.Toast.LENGTH_SHORT).show()
-                                    })
+                                    ({ jumpToMessage(replyId) })
                                 },
                             )
                         }
@@ -445,6 +512,7 @@ private fun DateSeparator(label: String) {
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
+    highlighted: Boolean,
     outgoing: Boolean,
     receipt: MessageReceipt?,
     onLongClick: () -> Unit,
@@ -475,10 +543,10 @@ private fun MessageBubble(
                 bottomStart = if (outgoing) 18.dp else 4.dp,
                 bottomEnd = if (outgoing) 4.dp else 18.dp,
             ),
-            color = if (outgoing) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant
+            color = when {
+                highlighted -> MaterialTheme.colorScheme.tertiaryContainer
+                outgoing -> MaterialTheme.colorScheme.primaryContainer
+                else -> MaterialTheme.colorScheme.surfaceVariant
             },
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
@@ -504,7 +572,11 @@ private fun MessageBubble(
                 MediaMessageContent(message, session, connected, mediaAuthorized)
                 if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = if (!message.isDeletedForEveryone && isEmojiOnlyMessage(message.text)) {
+                        MaterialTheme.typography.headlineLarge
+                    } else {
+                        MaterialTheme.typography.bodyLarge
+                    },
                 )
                 if (!message.editedAt.isNullOrBlank() && !message.isDeletedForEveryone) {
                     Text("Edited", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

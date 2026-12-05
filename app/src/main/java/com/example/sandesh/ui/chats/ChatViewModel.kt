@@ -2,6 +2,9 @@ package com.example.sandesh.ui.chats
 
 import com.example.sandesh.model.Attachment
 import com.example.sandesh.model.SharedLocation
+import com.example.sandesh.data.attachments.AttachmentCapabilities
+import com.example.sandesh.data.attachments.AttachmentDraft
+import com.example.sandesh.data.attachments.AttachmentDraftStatus
 
 
 import androidx.compose.runtime.getValue
@@ -69,6 +72,13 @@ internal fun interface MediaSendGateway {
                      replyToMessageId: Int?, attachmentIds: List<String>, location: SharedLocation?): MessageSendResult
 }
 
+internal interface AttachmentTransferGateway {
+    suspend fun capabilities(session: SessionRecord): AttachmentCapabilities
+    suspend fun upload(session: SessionRecord, conversationId: Int, draft: AttachmentDraft,
+                       limits: AttachmentCapabilities, remainingBytes: Long): Attachment
+    suspend fun cancel(session: SessionRecord, attachmentId: String)
+}
+
 internal data class ComposerState(
     val text: String = "",
     val sending: Boolean = false,
@@ -78,7 +88,7 @@ internal data class ComposerState(
     val replyToMessageId: Int? = null,
     val replyPreview: ReplyPreview? = null,
     val editingMessageId: Int? = null,
-    val attachments: List<Attachment> = emptyList(),
+    val attachments: List<AttachmentDraft> = emptyList(),
     val location: SharedLocation? = null,
 ) {
     override fun toString(): String = "ComposerState(sending=$sending, uncertain=$uncertain)"
@@ -134,16 +144,16 @@ internal class ChatViewModel(
         if (text.length <= 5000) updateComposer(composer.copy(text = text, error = null, operationId = null))
     }
 
-    fun addAttachment(expectedSession: SessionRecord, conversationId: Int, item: Attachment) {
+    fun addAttachment(expectedSession: SessionRecord, conversationId: Int, item: AttachmentDraft) {
         if (boundSession !== expectedSession || selection?.conversationId != conversationId ||
             history.restricted || composer.sending || composer.uncertain || composer.editingMessageId != null ||
-            composer.location != null || composer.attachments.any { it.id == item.id }) return
+            composer.location != null || composer.attachments.any { it.key == item.key }) return
         updateComposer(composer.copy(attachments = composer.attachments + item, operationId = null, error = null))
     }
 
-    fun removeAttachment(id: String) {
+    fun removeAttachment(key: String) {
         if (!composer.sending && !composer.uncertain) updateComposer(composer.copy(
-            attachments = composer.attachments.filterNot { it.id == id }, operationId = null, error = null))
+            attachments = composer.attachments.filterNot { it.key == key }, operationId = null, error = null))
     }
 
     fun setLocation(location: SharedLocation?) {
@@ -215,11 +225,14 @@ internal class ChatViewModel(
 
     fun cancelDelete() { if (!actions.busy) actions = MessageActionState() }
 
-    fun submitComposer(sendGateway: MessageSendGateway, mutationGateway: MessageMutationGateway, mediaGateway: MediaSendGateway? = null) {
-        if (composer.editingMessageId != null) saveEdit(mutationGateway) else sendMessage(sendGateway, mediaGateway)
+    fun submitComposer(sendGateway: MessageSendGateway, mutationGateway: MessageMutationGateway,
+                       mediaGateway: MediaSendGateway? = null, transferGateway: AttachmentTransferGateway? = null) {
+        if (composer.editingMessageId != null) saveEdit(mutationGateway)
+        else sendMessage(sendGateway, mediaGateway, transferGateway)
     }
 
-    fun sendMessage(sendGateway: MessageSendGateway, mediaGateway: MediaSendGateway? = null) {
+    fun sendMessage(sendGateway: MessageSendGateway, mediaGateway: MediaSendGateway? = null,
+                    transferGateway: AttachmentTransferGateway? = null) {
         val selected = selection ?: return
         val session = boundSession ?: return
         if (composer.sending || history.restricted || history.loadedPage == 0 || (selected.isLocked && !privateAuthorized) ||
@@ -228,7 +241,8 @@ internal class ChatViewModel(
         val attachments = composer.attachments
         val location = composer.location
         val media = attachments.isNotEmpty() || location != null
-        if ((text.isEmpty() && !media) || text.length > 5000 || (media && mediaGateway == null)) return
+        if ((text.isEmpty() && !media) || text.length > 5000 || (media && mediaGateway == null) ||
+            (attachments.any { it.uploaded == null } && transferGateway == null)) return
         val operationId = composer.operationId ?: UUID.randomUUID()
         val replyId = composer.replyToMessageId
         val replyPreview = composer.replyPreview
@@ -240,9 +254,63 @@ internal class ChatViewModel(
         ))
         // LAZY avoids assigning an already-completed job over a newer job in synchronous test gateways.
         val job = requestScope.launch(start = CoroutineStart.LAZY) {
+            val uploadedDrafts = attachments.toMutableList()
+            if (uploadedDrafts.any { it.uploaded == null }) {
+                val transfer = transferGateway
+                if (transfer == null) {
+                    if (generation == sendGeneration) updateComposer(composer.copy(
+                        sending = false, error = "Attachment upload is unavailable."
+                    ))
+                    return@launch
+                }
+                val limits = try { transfer.capabilities(session) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) {
+                    if (generation == sendGeneration && boundSession === session && selection == selected) {
+                        updateComposer(composer.copy(sending = false, error = "Unable to validate attachments. Try again."))
+                    }
+                    return@launch
+                }
+                for (index in uploadedDrafts.indices) {
+                    val draft = uploadedDrafts[index]
+                    if (draft.uploaded != null) continue
+                    uploadedDrafts[index] = draft.copy(status = AttachmentDraftStatus.Uploading, error = null)
+                    if (generation == sendGeneration && boundSession === session && selection == selected) {
+                        updateComposer(composer.copy(attachments = uploadedDrafts.toList()))
+                    }
+                    val uploaded = try {
+                        transfer.upload(
+                            session, selected.conversationId, draft, limits,
+                            limits.maxTotalBytes - uploadedDrafts.mapNotNull { it.uploaded }.sumOf { it.fileSize }
+                        )
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (failure: Exception) {
+                        uploadedDrafts[index] = draft.copy(
+                            status = AttachmentDraftStatus.Failed,
+                            error = failure.message ?: "Upload failed. Try again."
+                        )
+                        if (generation == sendGeneration && boundSession === session && selection == selected) {
+                            sendJob = null
+                            updateComposer(composer.copy(
+                                sending = false, uncertain = false, attachments = uploadedDrafts.toList(),
+                                error = uploadedDrafts[index].error
+                            ))
+                        }
+                        return@launch
+                    }
+                    uploadedDrafts[index] = draft.copy(
+                        status = AttachmentDraftStatus.Uploaded, uploaded = uploaded, error = null
+                    )
+                    if (generation == sendGeneration && boundSession === session && selection == selected) {
+                        updateComposer(composer.copy(attachments = uploadedDrafts.toList()))
+                    }
+                }
+            }
             val result = try {
-                if (media) mediaGateway!!.send(session, selected.conversationId, text, operationId, replyId, attachments.map { it.id }, location)
-                else sendGateway.send(session, selected.conversationId, text, operationId, replyId)
+                if (media) mediaGateway!!.send(
+                    session, selected.conversationId, text, operationId, replyId,
+                    uploadedDrafts.mapNotNull { it.uploaded?.id }, location
+                ) else sendGateway.send(session, selected.conversationId, text, operationId, replyId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -254,6 +322,20 @@ internal class ChatViewModel(
                 MessageSendResult.Accepted -> {
                     updateComposer(ComposerState())
                     refreshHistory()
+                }
+                MessageSendResult.PendingAttachmentsUnavailable -> {
+                    val transfer = transferGateway
+                    uploadedDrafts.mapNotNull { it.uploaded?.id }.forEach { id ->
+                        try { transfer?.cancel(session, id) } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { Unit }
+                    }
+                    updateComposer(composer.copy(
+                        sending = false, uncertain = false,
+                        attachments = uploadedDrafts.map {
+                            it.copy(status = AttachmentDraftStatus.RetryRequired, uploaded = null, error = null)
+                        },
+                        error = "Pending files expired. Send again to re-upload them."
+                    ))
                 }
                 MessageSendResult.Restricted -> {
                     closeConversation()

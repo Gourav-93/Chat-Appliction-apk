@@ -18,6 +18,10 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val invitationPreview = providers.gradleProperty("SANDESH_ENABLE_INVITATION_PREVIEW")
+            .map { it.equals("true", ignoreCase = true) }
+            .orElse(false)
+        buildConfigField("boolean", "ENABLE_INVITATION_PREVIEW", invitationPreview.get().toString())
     }
 
     buildTypes {
