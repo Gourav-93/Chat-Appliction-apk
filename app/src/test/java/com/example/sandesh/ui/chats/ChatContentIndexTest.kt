@@ -13,10 +13,36 @@ class ChatContentIndexTest {
         assertEquals(listOf(3,1), ChatContentIndex.search(input," hello ").map { it.id })
         assertTrue(ChatContentIndex.search(input," ").isEmpty())
     }
-    @Test fun linksAreFilteredAndDeduplicated() {
-        val input = listOf(message(1,"https://example.com/a. http://example.com/b!"), message(2,"https://example.com/a"), message(3,"https://hidden.example.com",true), message(4,"ftp://example.com javascript:alert(1) https://"))
-        assertEquals(listOf("https://example.com/a","http://example.com/b"), ChatContentIndex.links(input))
+    @Test fun linksAreNormalizedFilteredDeduplicatedAndNewestFirst() {
+        val input = listOf(
+            message(1, "https://EXAMPLE.com:443/a/../a. http://example.com:80/b!"),
+            message(2, "https://example.com/a"),
+            message(3, "https://hidden.example.com", true),
+            message(4, "ftp://example.com javascript:alert(1) https://"),
+        )
+        assertEquals(
+            listOf("https://example.com/a", "http://example.com/b"),
+            ChatContentIndex.links(input),
+        )
+        assertEquals("https://example.com/", ChatContentIndex.normalizeSharedLink("HTTPS://EXAMPLE.COM"))
+        assertNull(ChatContentIndex.normalizeSharedLink("javascript:alert(1)"))
     }
+    @Test fun previewsMatchReactGroupOrderAndLimit() {
+        val media = Attachment("i", "image.png", "image/png", 10)
+        val document = Attachment("d", "file.pdf", "application/pdf", 20)
+        val input = listOf(
+            message(1, "https://example.com/old", attachments = listOf(document)),
+            message(2, "https://example.com/new", attachments = listOf(media)),
+        )
+
+        val previews = ChatContentIndex.previews(input)
+
+        assertEquals(3, previews.size)
+        assertEquals(SharedContentType.Media, previews[0].type)
+        assertEquals(SharedContentType.Docs, previews[1].type)
+        assertEquals(SharedContentType.Links, previews[2].type)
+    }
+
     @Test fun attachmentsAreCategorizedAndDeletedItemsExcluded() {
         val image = Attachment("i","image.png","image/png",10)
         val pdf = Attachment("d","file.pdf","application/pdf",20)

@@ -6,6 +6,11 @@ import java.net.URI
 
 internal enum class SharedContentType { Media, Links, Docs }
 internal data class SharedAttachment(val message: ChatMessage, val attachment: Attachment)
+internal sealed interface SharedPreview {
+    val type: SharedContentType
+    data class File(override val type: SharedContentType, val item: SharedAttachment) : SharedPreview
+    data class Link(val href: String) : SharedPreview { override val type = SharedContentType.Links }
+}
 
 internal object ChatContentIndex {
     private val linkPattern = Regex("https?://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
@@ -18,11 +23,35 @@ internal object ChatContentIndex {
     fun links(messages: List<ChatMessage>): List<String> = messages.asReversed().asSequence()
         .filterNot { it.isDeletedForEveryone }.flatMap { linkPattern.findAll(it.text) }
         .map { it.value.trimEnd('.', ',', ';', '!', '?', ')', ']') }
-        .mapNotNull { raw -> runCatching {
-            val uri = URI(raw)
-            raw.takeIf { uri.scheme.equals("https", true) || uri.scheme.equals("http", true) }
-                ?.takeIf { !uri.host.isNullOrBlank() }
-        }.getOrNull() }.distinct().toList()
+        .mapNotNull(::normalizeSharedLink)
+        .distinct()
+        .toList()
+
+    fun normalizeSharedLink(raw: String): String? = runCatching {
+        val source = URI(raw)
+        val scheme = source.scheme?.lowercase().takeIf { it == "https" || it == "http" } ?: return null
+        val host = source.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val port = if ((scheme == "https" && source.port == 443) ||
+            (scheme == "http" && source.port == 80)) -1 else source.port
+        URI(
+            scheme,
+            source.userInfo,
+            host,
+            port,
+            source.rawPath?.ifEmpty { "/" } ?: "/",
+            source.rawQuery,
+            source.rawFragment,
+        ).normalize().toASCIIString()
+    }.getOrNull()
+
+    fun previews(messages: List<ChatMessage>): List<SharedPreview> {
+        val media = attachments(messages, SharedContentType.Media).take(3)
+            .map { SharedPreview.File(SharedContentType.Media, it) }
+        val docs = attachments(messages, SharedContentType.Docs).take(3)
+            .map { SharedPreview.File(SharedContentType.Docs, it) }
+        val links = links(messages).take(3).map(SharedPreview::Link)
+        return (media + docs + links).take(3)
+    }
 
     fun attachments(messages: List<ChatMessage>, type: SharedContentType): List<SharedAttachment> {
         if (type == SharedContentType.Links) return emptyList()

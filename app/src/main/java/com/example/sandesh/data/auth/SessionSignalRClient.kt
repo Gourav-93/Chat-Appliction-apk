@@ -433,6 +433,8 @@ internal class SessionSignalRClient(
                 val failure = invocation.awaitFailure()
                 when {
                     failure == null -> MessageSendResult.Accepted
+                    failure.containsMessage("pending_attachments_unavailable") ->
+                        MessageSendResult.PendingAttachmentsUnavailable
                     failure.containsMessage("contact_blocked:") -> MessageSendResult.InvalidRequest("Unblock this contact before sending messages.")
                     failure.containsMessage("privacy_access_required:") || failure.containsMessage("conversation_unavailable:") ->
                         MessageSendResult.Restricted
