@@ -242,8 +242,13 @@ class AdvancedMessagingTest {
     fun attachmentOnlySend_reusesOperationIdAndPreservesReplyOnRetry() {
         val vm = readyVm(listOf(message(1)))
         val attachment = com.example.sandesh.model.Attachment("aabbccdd-1111-2222-3333-444455556666", "report.pdf", "application/pdf", 100)
+        val draft = com.example.sandesh.data.attachments.AttachmentDraft(
+            key = "report.pdf:100:content://test/report", uri = "content://test/report",
+            fileName = "report.pdf", contentType = "application/pdf", fileSize = 100, isImage = false,
+            status = com.example.sandesh.data.attachments.AttachmentDraftStatus.Uploaded, uploaded = attachment,
+        )
         vm.beginReply(message(1))
-        vm.addAttachment(session, 1, attachment)
+        vm.addAttachment(session, 1, draft)
         val operations = mutableListOf<java.util.UUID>()
         val gateway = MediaSendGateway { _, conversationId, text, operationId, replyId, ids, location ->
             assertEquals(1, conversationId)
@@ -257,8 +262,8 @@ class AdvancedMessagingTest {
         vm.sendMessage(noSend(), gateway)
         assertTrue(vm.composer.uncertain)
         vm.cancelReply()
-        vm.removeAttachment(attachment.id)
-        assertEquals(listOf(attachment), vm.composer.attachments)
+        vm.removeAttachment(draft.key)
+        assertEquals(listOf(draft), vm.composer.attachments)
         vm.sendMessage(noSend(), gateway)
         assertEquals(2, operations.size)
         assertEquals(operations.first(), operations.last())

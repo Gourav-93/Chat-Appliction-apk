@@ -5,6 +5,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
@@ -14,11 +15,17 @@ import com.example.sandesh.model.needsReadBy
 import com.example.sandesh.ui.auth.SendOtpViewModel
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.withContext
 
-internal data class ParticipantActivity(val presence: UserPresencePayload? = null, val typing: Boolean = false)
+internal data class ParticipantActivity(
+    val presence: UserPresencePayload? = null,
+    val typing: Boolean = false,
+    val error: String? = null,
+    val retry: () -> Unit = {},
+)
 
 /** Effects exist only while the selected native chat is on screen. */
 @Composable
@@ -28,6 +35,7 @@ internal fun observeParticipantActivity(
     connected: Boolean, foreground: Boolean, typingAllowed: Boolean = true, privacyAuthorized: Boolean = false,
 ): ParticipantActivity {
     val enabled = connected && foreground && (!selection.isLocked || privacyAuthorized) && !chat.history.restricted
+    val effectScope = rememberCoroutineScope()
     val typingEnabled = enabled && typingAllowed
     var presence by remember(session, selection, snapshot.presenceRevision, enabled) {
         mutableStateOf<UserPresencePayload?>(null)
@@ -58,12 +66,21 @@ internal fun observeParticipantActivity(
     // MarkRead is conversation-level in this backend (not a per-message API).
     // Only use it when a successful history load reveals unread incoming messages.
     val unreadIds = chat.history.messages.filter { it.needsReadBy(session.userId) }.map { it.id }
-    LaunchedEffect(session, selection, enabled, unreadIds, chat.history.loadedPage) {
-        if (enabled && chat.history.loadedPage > 0 && unreadIds.isNotEmpty()) {
-            repeat(3) {
-                if (chat.selection != selection || chat.history.restricted) return@LaunchedEffect
-                if (sendOtp.markConversationRead(session, selection.conversationId)) return@LaunchedEffect
-                delay(1_000L)
+    val unreadKey = unreadIds.joinToString(",")
+    var failedReadKey by remember(session, selection) { mutableStateOf<String?>(null) }
+    var readError by remember(session, selection) { mutableStateOf<String?>(null) }
+    var readAttempt by remember(session, selection) { mutableStateOf(0) }
+    LaunchedEffect(session, selection, enabled, unreadKey, chat.history.loadedPage, readAttempt) {
+        if (enabled && chat.history.loadedPage > 0 && unreadIds.isNotEmpty() && failedReadKey != unreadKey) {
+            if (chat.selection != selection || chat.history.restricted) return@LaunchedEffect
+            if (sendOtp.markConversationRead(session, selection.conversationId)) {
+                failedReadKey = null
+                readError = null
+            } else if (chat.selection == selection && enabled) {
+                // Match React: retain the failed key and require the visible
+                // activity retry action before attempting MarkRead again.
+                failedReadKey = unreadKey
+                readError = "Read receipts could not be updated."
             }
         }
     }
@@ -99,5 +116,20 @@ internal fun observeParticipantActivity(
             }
         }
     }
-    return ParticipantActivity(presence, typing)
+    val activityError = readError ?: snapshot.receiptError
+    return ParticipantActivity(
+        presence = presence,
+        typing = typing,
+        error = activityError,
+        retry = {
+            if (enabled) {
+                failedReadKey = null
+                readError = null
+                readAttempt++
+                if (snapshot.receiptError != null) {
+                    effectScope.launch { sendOtp.retryDeliveryReceipts(session) }
+                }
+            }
+        },
+    )
 }

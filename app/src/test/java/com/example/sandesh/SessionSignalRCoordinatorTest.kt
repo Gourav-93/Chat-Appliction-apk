@@ -11,6 +11,8 @@ import com.example.sandesh.data.auth.SessionSignalROwner
 import com.example.sandesh.data.messages.MessageHistoryResult
 import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.MessageSendResult
+import com.example.sandesh.model.ChatActivityEvent
+import com.example.sandesh.model.SignalRMessagePayload
 import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -233,6 +235,36 @@ class SessionSignalRCoordinatorTest {
     }
 
     @Test
+    fun failedDeliveryIsRetainedForManualRetryAndClearedOnOwnerChange() = runBlocking {
+        val factory = FakeConnectionFactory()
+        val coordinator = coordinator(factory)
+        try {
+            coordinator.bind(ownerA)
+            awaitState(coordinator, SessionSignalRConnectionState.Connected)
+            val first = factory.connections.single()
+            first.deliveryResults.add(false)
+            first.emitIncoming(41, ownerA.userId)
+            awaitCondition { coordinator.activity.value.receiptError != null }
+            assertEquals(1, first.deliveryAttempts.get())
+
+            first.deliveryResults.add(true)
+            assertTrue(coordinator.retryDeliveryReceipts(ownerA))
+            assertEquals(2, first.deliveryAttempts.get())
+            assertEquals(null, coordinator.activity.value.receiptError)
+
+            first.deliveryResults.add(false)
+            first.emitIncoming(42, ownerA.userId)
+            awaitCondition { coordinator.activity.value.receiptError != null }
+            coordinator.bind(ownerB)
+            awaitState(coordinator, SessionSignalRConnectionState.Connected)
+            assertEquals(null, coordinator.activity.value.receiptError)
+            assertFalse(coordinator.retryDeliveryReceipts(ownerA))
+        } finally {
+            coordinator.shutdown()
+        }
+    }
+
+    @Test
     fun mutationUsesOnlyCurrentOwnedConnectionAndInvalidatesContent() = runBlocking {
         val factory = FakeConnectionFactory()
         val coordinator = coordinator(factory)
@@ -306,13 +338,38 @@ class SessionSignalRCoordinatorTest {
         val historyRequests = AtomicInteger()
         val sendRequests = AtomicInteger()
         val mutationRequests = AtomicInteger()
+        val deliveryAttempts = AtomicInteger()
+        val deliveryResults = java.util.concurrent.ConcurrentLinkedQueue<Boolean>()
         private var contentListener: ((Boolean) -> Unit)? = null
+        private var activityListener: ((ChatActivityEvent) -> Unit)? = null
 
         override fun setContentListener(listener: (Boolean) -> Unit) {
             contentListener = listener
         }
 
         fun emitContent(sensitive: Boolean) { contentListener?.invoke(sensitive) }
+
+        override fun setActivityListener(listener: (ChatActivityEvent) -> Unit) {
+            activityListener = listener
+        }
+
+        fun emitIncoming(messageId: Int, receiverId: String) {
+            val payload = SignalRMessagePayload().apply {
+                id = messageId
+                conversationId = 7
+                senderId = "sender"
+                senderName = "Sender"
+                this.receiverId = receiverId
+                text = "hello"
+                sentAt = "2026-12-04T00:00:00Z"
+            }
+            activityListener?.invoke(ChatActivityEvent.Incoming(listOf(payload)))
+        }
+
+        override suspend fun markDelivered(id: Int): Boolean {
+            deliveryAttempts.incrementAndGet()
+            return deliveryResults.poll() ?: true
+        }
 
         override suspend fun sendTextMessage(conversationId: Int, text: String, clientMessageId: UUID): MessageSendResult {
             sendRequests.incrementAndGet()

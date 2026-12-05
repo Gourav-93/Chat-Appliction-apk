@@ -2,7 +2,12 @@ package com.example.sandesh.ui.chats
 
 import android.content.Intent
 import android.net.Uri
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
@@ -11,6 +16,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.attachments.AttachmentClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.conversations.ConversationSection
 import com.example.sandesh.model.ConversationSummary
@@ -34,6 +43,7 @@ internal fun ContactDetailsDialog(
     val docs = remember(history.messages) { ChatContentIndex.attachments(history.messages, SharedContentType.Docs) }
     val links = remember(history.messages) { ChatContentIndex.links(history.messages) }
     val matches = remember(history.messages, query) { ChatContentIndex.search(history.messages, query) }
+    val previews = remember(history.messages) { ChatContentIndex.previews(history.messages) }
     val busy = history.isLoading || history.isLoadingOlder
     if (view == "edit") {
         ContactInfoDialog(selection, alias, onSave, onDismiss = { view = "details" })
@@ -49,6 +59,26 @@ internal fun ContactDetailsDialog(
                         item { TextButton(onClick = { view = "edit" }) { Text("Edit contact name") } }
                         item { TextButton(onClick = { view = "search" }) { Text("Search chat") } }
                         item { TextButton(onClick = { view = "shared" }) { Text("Media, links and docs (${media.size + docs.size + links.size}${if (history.hasMore) "+" else ""})") } }
+                        if (previews.isNotEmpty()) item {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                previews.forEach { preview ->
+                                    SharedPreviewCard(
+                                        preview = preview,
+                                        session = session,
+                                        connected = connected,
+                                        authorized = authorized,
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            filter = preview.type
+                                            view = "shared"
+                                        },
+                                    )
+                                }
+                            }
+                        }
                         val section = if (selection.isArchived) ConversationSection.Archived else ConversationSection.Normal
                         val summary = ConversationSummary(selection.conversationId, selection.participantId, selection.participantName,
                             selection.participantMobileNumber, null, null, null, 0, selection.isLocked, selection.isArchived)
@@ -92,4 +122,82 @@ internal fun ContactDetailsDialog(
             }
         }, confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
         dismissButton = { if (view != "details") TextButton(onClick = { view = "details" }) { Text("Back") } })
+}
+
+@Composable
+private fun SharedPreviewCard(
+    preview: SharedPreview,
+    session: SessionRecord,
+    connected: Boolean,
+    authorized: () -> Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val file = (preview as? SharedPreview.File)?.item?.attachment
+    val canLoadImage = preview.type == SharedContentType.Media && file?.isImage == true &&
+        file.isAvailable != false && connected && authorized()
+    var bitmap by remember(session, file?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
+    LaunchedEffect(session, file?.id, canLoadImage) {
+        if (!canLoadImage) {
+            bitmap = null
+            return@LaunchedEffect
+        }
+        val imageFile = requireNotNull(file)
+        try {
+            val bytes = AttachmentClient.download(session, imageFile)
+            try {
+                bitmap = withContext(Dispatchers.Default) {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    var sample = 1
+                    while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 240) sample *= 2
+                    BitmapFactory.decodeByteArray(
+                        bytes, 0, bytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample },
+                    )
+                }
+            } finally {
+                bytes.fill(0)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            bitmap = null
+        }
+    }
+    val label = when (preview) {
+        is SharedPreview.File -> preview.item.attachment.fileName
+        is SharedPreview.Link -> preview.href
+    }
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(96.dp),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            bitmap?.let {
+                Image(
+                    it.asImageBitmap(),
+                    contentDescription = label,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            } ?: Column(
+                Modifier.padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    when (preview.type) {
+                        SharedContentType.Media -> "Media"
+                        SharedContentType.Docs -> "Document"
+                        SharedContentType.Links -> "Link"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Text(label, maxLines = 2, style = MaterialTheme.typography.labelSmall)
+            }
+        }
+    }
 }
