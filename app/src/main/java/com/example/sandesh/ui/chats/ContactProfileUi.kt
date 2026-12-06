@@ -28,6 +28,9 @@ import androidx.compose.ui.unit.dp
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.model.contactDisplayName
+import com.example.sandesh.ui.theme.ChatsDarkAccent
+import com.example.sandesh.ui.theme.ChatsMint
+import com.example.sandesh.ui.theme.ChatsTeal
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -53,9 +56,9 @@ internal fun DashboardProfileMenu(
             onClick = { expanded = true },
             modifier = Modifier.size(48.dp).semantics { contentDescription = menuLabel },
         ) {
-            Surface(shape = CircleShape, color = scheme.primaryContainer, modifier = Modifier.size(36.dp)) {
+            Surface(shape = CircleShape, color = if (darkTheme) scheme.surfaceVariant else ChatsMint, modifier = Modifier.size(36.dp)) {
                 Box(contentAlignment = Alignment.Center) {
-                    Text(name.take(1).uppercase(), color = scheme.onPrimaryContainer)
+                    Text(name.take(1).uppercase(), color = if (darkTheme) ChatsDarkAccent else ChatsTeal)
                 }
             }
         }
