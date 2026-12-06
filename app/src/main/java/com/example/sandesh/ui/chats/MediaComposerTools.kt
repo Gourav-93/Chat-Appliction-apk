@@ -1,3 +1,4 @@
+// Owns composer media launchers, attachment drafts, and location controls.
 package com.example.sandesh.ui.chats
 
 import android.Manifest
@@ -26,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.attachments.AttachmentClient
@@ -36,15 +38,35 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 
+internal class ComposerMediaActions(
+    val canPickOrCapture: Boolean,
+    val canShareLocation: Boolean,
+    val onGallery: () -> Unit,
+    val onDocument: () -> Unit,
+    val onLocation: () -> Unit,
+    val onCamera: () -> Unit,
+)
+
 @Composable
-internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, composer: ComposerState,
-                                enabled: Boolean, busy: Boolean, onBusy: (Boolean) -> Unit, authorized: () -> Boolean,
-                                onAttachment: (Attachment) -> Unit, onRemove: (String) -> Unit, onLocation: (SharedLocation?) -> Unit) {
+internal fun MediaComposerTools(
+    session: SessionRecord,
+    conversationId: Int,
+    composer: ComposerState,
+    enabled: Boolean,
+    busy: Boolean,
+    onBusy: (Boolean) -> Unit,
+    authorized: () -> Boolean,
+    onAttachment: (Attachment) -> Unit,
+    onRemove: (String) -> Unit,
+    onLocation: (SharedLocation?) -> Unit,
+    content: @Composable (mediaActions: ComposerMediaActions, draftControls: @Composable () -> Unit) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latest by rememberUpdatedState(composer)
     val permitted by rememberUpdatedState(authorized)
     val allowed by rememberUpdatedState(enabled)
+    val latestBusy by rememberUpdatedState(busy)
     var error by remember(session, conversationId) { mutableStateOf<String?>(null) }
     var job by remember(session, conversationId) { mutableStateOf<Job?>(null) }
     var locationDialog by remember(session, conversationId) { mutableStateOf(false) }
@@ -116,7 +138,7 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
         onDispose { cameraFile?.delete() }
     }
     LaunchedEffect(enabled) { if (!enabled) { locationDialog = false; job?.cancel(); draftPreviews.clear() } }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+    val draftControls: @Composable () -> Unit = {
         if (composer.attachments.isNotEmpty()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${composer.attachments.size} files · ${composer.attachments.sumOf { it.fileSize } / 1024} KB", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -143,7 +165,13 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                     Image(preview.asImageBitmap(), contentDescription = item.fileName,
                         modifier = Modifier.size(48.dp).padding(end = 4.dp), contentScale = ContentScale.Crop)
                 }
-                Text(item.fileName, modifier = Modifier.weight(1f), maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = item.fileName,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall,
+                )
                 TextButton(enabled = enabled && !busy && !composer.uncertain, onClick = {
                     if (!permitted()) return@TextButton
                     onBusy(true); error = null
@@ -168,15 +196,40 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
             TextButton(onClick = { job?.cancel(); error = "Transfer cancelled. Unclaimed uploads expire on the server." }) { Text("Cancel transfer") }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-        Row {
-            TextButton(enabled = enabled && !busy && cameraFile == null && composer.location == null && !composer.uncertain, onClick = {
-                picker.launch(arrayOf("image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain",
+    }
+
+    // Location can replace an existing location draft and does not share the camera-file guard.
+    fun canPickOrCapture() = allowed && !latestBusy && cameraFile == null && latest.location == null && !latest.uncertain
+    fun canShareLocation() = allowed && !latestBusy && latest.attachments.isEmpty() && !latest.uncertain
+
+    // Keep launchers here and recheck the current eligibility when a panel action is invoked.
+    fun launchPicker(mimeTypes: Array<String>) {
+        if (canPickOrCapture() && permitted()) picker.launch(mimeTypes)
+    }
+    content(
+        ComposerMediaActions(
+            canPickOrCapture = canPickOrCapture(),
+            canShareLocation = canShareLocation(),
+            onGallery = { launchPicker(arrayOf("image/jpeg", "image/png", "image/webp")) },
+            onDocument = {
+                launchPicker(arrayOf(
+                    "application/pdf",
+                    "text/plain",
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"))
-            }) { Text("Attach files") }
-            TextButton(enabled = enabled && !busy && cameraFile == null && composer.location == null && !composer.uncertain, onClick = {
-                if (!permitted()) return@TextButton
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                ))
+            },
+            onLocation = openLocation@{
+                if (!canShareLocation() || !permitted()) return@openLocation
+                lat = latest.location?.latitude?.toString().orEmpty()
+                lon = latest.location?.longitude?.toString().orEmpty()
+                locationRequest = 0
+                error = null
+                locationDialog = true
+            },
+            onCamera = capture@{
+                if (!canPickOrCapture() || !permitted()) return@capture
                 runCatching {
                     val directory = java.io.File(context.cacheDir, "phase7-camera").apply { mkdirs() }
                     // Remove abandoned captures from previous process sessions.
@@ -185,12 +238,10 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                     cameraFile = file
                     camera.launch(androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".mediafiles", file))
                 }.onFailure { cameraFile?.delete(); cameraFile = null; error = "Camera unavailable." }
-            }) { Text("Camera") }
-            TextButton(enabled = enabled && !busy && composer.attachments.isEmpty() && !composer.uncertain, onClick = {
-                lat = composer.location?.latitude?.toString().orEmpty(); lon = composer.location?.longitude?.toString().orEmpty(); locationRequest = 0; error = null; locationDialog = true
-            }) { Text("Location") }
-        }
-    }
+            },
+        ),
+        draftControls,
+    )
     if (locationDialog) {
         val point = lat.toDoubleOrNull()?.let { a -> lon.toDoubleOrNull()?.let { b -> SharedLocation(a,b) } }?.takeIf { it.isValid() }
         AlertDialog(onDismissRequest = { locationDialog = false }, title = { Text("Share static location") },
