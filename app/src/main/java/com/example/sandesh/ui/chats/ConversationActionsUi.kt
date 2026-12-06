@@ -1,7 +1,10 @@
+// Presents conversation actions and their confirmation dialogs.
 package com.example.sandesh.ui.chats
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AlertDialogDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
@@ -14,11 +17,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import com.example.sandesh.R
 import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.conversations.ConversationSection
 import com.example.sandesh.model.ConversationSummary
+import com.example.sandesh.ui.theme.ChatsCharcoal
+import com.example.sandesh.ui.theme.ChatsDarkAccent
+import com.example.sandesh.ui.theme.ChatsTeal
 
 internal data class ConversationActionRequest(
     val conversation: ConversationSummary,
@@ -87,6 +97,11 @@ internal fun ConversationActionDialog(
     onConfirm: () -> Unit,
 ) {
     val action = request.action
+    val archiveAction = action == ConversationAction.Archive || action == ConversationAction.Unarchive
+    val scheme = MaterialTheme.colorScheme
+    val darkTheme = scheme.surface.luminance() < 0.5f
+    val foreground = if (darkTheme) scheme.onSurface else ChatsCharcoal
+    val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
     val detail = when (action) {
         ConversationAction.Archive -> "Move this chat to Archived Chats. Messages will not be deleted."
         ConversationAction.Unarchive -> "Move this chat back to your main chat list."
@@ -96,9 +111,26 @@ internal fun ConversationActionDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
+        containerColor = if (archiveAction) {
+            if (darkTheme) scheme.surfaceVariant else Color.White
+        } else AlertDialogDefaults.containerColor,
+        titleContentColor = if (archiveAction) foreground else AlertDialogDefaults.titleContentColor,
+        textContentColor = if (archiveAction) scheme.onSurfaceVariant else AlertDialogDefaults.textContentColor,
         title = { Text(action.label) },
         text = { Text("${request.contactName}\n\n$detail") },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-        confirmButton = { TextButton(onClick = onConfirm) { Text("Confirm") } },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                colors = if (archiveAction) ButtonDefaults.textButtonColors(contentColor = foreground)
+                else ButtonDefaults.textButtonColors(),
+            ) { Text(if (archiveAction) stringResource(R.string.chats_archive_cancel) else "Cancel") }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                colors = if (archiveAction) ButtonDefaults.textButtonColors(contentColor = accent)
+                else ButtonDefaults.textButtonColors(),
+            ) { Text(if (archiveAction) stringResource(R.string.chats_archive_confirm) else "Confirm") }
+        },
     )
 }

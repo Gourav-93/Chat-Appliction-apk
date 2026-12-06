@@ -1,3 +1,4 @@
+// Renders chat attachments and locations, including image viewing and file export.
 package com.example.sandesh.ui.chats
 
 import android.content.Intent
@@ -7,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Alignment
@@ -15,6 +17,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -33,23 +37,36 @@ import kotlinx.coroutines.sync.withPermit
 private val previewDownloads = Semaphore(2)
 
 @Composable
-internal fun MediaMessageContent(message: ChatMessage, session: SessionRecord, connected: Boolean, authorized: () -> Boolean) {
+internal fun MediaMessageContent(
+    message: ChatMessage,
+    session: SessionRecord,
+    connected: Boolean,
+    authorized: () -> Boolean,
+    inlineCardColor: Color? = null,
+) {
     if (message.isDeletedForEveryone) return
     val context = LocalContext.current
     message.location?.let { point ->
-        Text("Shared location", style = MaterialTheme.typography.titleSmall)
-        Text("${point.latitude}, ${point.longitude}", style = MaterialTheme.typography.bodySmall)
-        TextButton(onClick = {
-            val uri = Uri.parse("geo:${point.latitude},${point.longitude}?q=${point.latitude},${point.longitude}")
-            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                .onFailure { android.widget.Toast.makeText(context, "No Maps app available", android.widget.Toast.LENGTH_SHORT).show() }
-        }) { Text("Open in Maps") }
+        InlineMediaCard(inlineCardColor) {
+            Text("Shared location", style = MaterialTheme.typography.titleSmall)
+            Text("${point.latitude}, ${point.longitude}", style = MaterialTheme.typography.bodySmall)
+            TextButton(onClick = {
+                val uri = Uri.parse("geo:${point.latitude},${point.longitude}?q=${point.latitude},${point.longitude}")
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    .onFailure { android.widget.Toast.makeText(context, "No Maps app available", android.widget.Toast.LENGTH_SHORT).show() }
+            }) { Text("Open in Maps") }
+        }
     }
     val images = message.attachments.filter { it.isImage && it.isAvailable != false }
     var activeImage by remember(message.id, session) { mutableStateOf<String?>(null) }
     val index = images.indexOfFirst { it.id == activeImage }
     message.attachments.forEach { item ->
-        key(session, item.id) { AttachmentRow(item, session, connected, authorized, onOpenImage = { activeImage = item.id }) }
+        key(session, item.id) {
+            InlineMediaCard(inlineCardColor) {
+                AttachmentRow(item, session, connected, authorized, inlineCard = inlineCardColor != null,
+                    onOpenImage = { activeImage = item.id })
+            }
+        }
     }
     if (index >= 0 && connected && authorized()) {
         Dialog(onDismissRequest = { activeImage = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -74,8 +91,25 @@ internal fun MediaMessageContent(message: ChatMessage, session: SessionRecord, c
     LaunchedEffect(connected, index) { if (!connected || index < 0 || !authorized()) activeImage = null }
 }
 @Composable
+private fun InlineMediaCard(color: Color?, content: @Composable () -> Unit) {
+    // Only message bubbles supply a card color. Contact Details uses the existing layout.
+    if (color == null) {
+        content()
+        return
+    }
+    Surface(shape = RoundedCornerShape(10.dp), color = color, contentColor = LocalContentColor.current) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            content()
+        }
+    }
+}
+
+@Composable
 private fun AttachmentRow(item: Attachment, session: SessionRecord, connected: Boolean, authorized: () -> Boolean,
-                          viewer: Boolean = false, onOpenImage: () -> Unit = {}) {
+                          viewer: Boolean = false, inlineCard: Boolean = false, onOpenImage: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val permitted by rememberUpdatedState(authorized)
@@ -132,20 +166,27 @@ private fun AttachmentRow(item: Attachment, session: SessionRecord, connected: B
         finally { busy = false }
     }
     if (canPreview) bitmap?.let {
+        val maxHeight = if (viewer) 420.dp else 200.dp
+        // Narrow the inline frame when the height cap limits a portrait image.
+        val frame = if (inlineCard) Modifier.widthIn(max = maxHeight * (it.width.toFloat() / it.height))
+        else Modifier
         Image(it.asImageBitmap(), contentDescription = item.fileName,
-            modifier = Modifier.fillMaxWidth().heightIn(max = if (viewer) 420.dp else 200.dp)
+            modifier = frame.fillMaxWidth().heightIn(max = maxHeight)
+                .then(if (inlineCard) Modifier.clip(RoundedCornerShape(8.dp)) else Modifier)
                 .then(if (viewer) Modifier else Modifier.clickable { if (online && permitted()) onOpenImage() }),
             contentScale = ContentScale.Fit)
     }
     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (item.isAvailable == false) Text("Attachment unavailable") else {
-        Row {
+        val actions: @Composable () -> Unit = {
             if (item.isImage && !viewer) TextButton(enabled = canPreview && !busy, onClick = {
                 if (bitmap == null) retryPreview++ else if (permitted()) onOpenImage()
             }) { Text(if (bitmap == null) "Retry preview" else "Open image") }
             if (viewer && bitmap == null && error != null) TextButton(enabled = canPreview && !busy, onClick = { retryPreview++ }) { Text("Retry") }
             TextButton(enabled = connected && !busy, onClick = { if (permitted()) confirm = true }) { Text("Save file") }
         }
+        if (inlineCard) FlowRow { actions() }
+        else Row { actions() }
     }
     LaunchedEffect(connected, canPreview) { if (!connected || !permitted()) { bitmap = null; confirm = false } }
     error?.let { Text(it, style = MaterialTheme.typography.bodySmall) }

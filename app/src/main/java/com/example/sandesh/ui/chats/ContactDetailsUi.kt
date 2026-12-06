@@ -1,3 +1,4 @@
+// Shows contact details, conversation actions, and shared content for the current chat.
 package com.example.sandesh.ui.chats
 
 import android.content.Intent
@@ -13,6 +14,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
@@ -24,6 +26,8 @@ import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.conversations.ConversationSection
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.contactDisplayName
+import com.example.sandesh.ui.theme.ChatsDarkAccent
+import com.example.sandesh.ui.theme.ChatsTeal
 
 @Composable
 internal fun ContactDetailsDialog(
@@ -45,6 +49,7 @@ internal fun ContactDetailsDialog(
     val matches = remember(history.messages, query) { ChatContentIndex.search(history.messages, query) }
     val previews = remember(history.messages) { ChatContentIndex.previews(history.messages) }
     val busy = history.isLoading || history.isLoadingOlder
+    val archiveAccent = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) ChatsDarkAccent else ChatsTeal
     if (view == "edit") {
         ContactInfoDialog(selection, alias, onSave, onDismiss = { view = "details" })
         return
@@ -83,7 +88,16 @@ internal fun ContactDetailsDialog(
                         val summary = ConversationSummary(selection.conversationId, selection.participantId, selection.participantName,
                             selection.participantMobileNumber, null, null, null, 0, selection.isLocked, selection.isArchived)
                         items(ConversationAction.entries.filter { it.allowedIn(section) }) { action ->
-                            TextButton(enabled = actionsEnabled, onClick = { onAction(ConversationActionRequest(summary, action, name)) }) { Text(action.label) }
+                            val colors = when (action) {
+                                ConversationAction.Archive, ConversationAction.Unarchive ->
+                                    ButtonDefaults.textButtonColors(contentColor = archiveAccent)
+                                else -> ButtonDefaults.textButtonColors()
+                            }
+                            TextButton(
+                                enabled = actionsEnabled,
+                                onClick = { onAction(ConversationActionRequest(summary, action, name)) },
+                                colors = colors,
+                            ) { Text(action.label) }
                         }
                         if (onPrivacy != null) item { TextButton(enabled = actionsEnabled, onClick = { onPrivacy() }) { Text(if (selection.isLocked) "Remove chat lock" else "Lock chat") } }
                         item { TextButton(enabled = blockEnabled && blocked != null, onClick = onBlock) { Text(if (blocked == true) "Unblock user" else "Block user") } }

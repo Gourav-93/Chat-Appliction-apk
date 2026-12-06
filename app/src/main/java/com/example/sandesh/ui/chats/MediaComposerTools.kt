@@ -1,3 +1,4 @@
+// Owns composer media launchers, attachment drafts, and location controls.
 package com.example.sandesh.ui.chats
 
 import android.Manifest
@@ -26,6 +27,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.attachments.AttachmentClient
@@ -37,29 +39,62 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 
+internal class ComposerMediaActions(
+    val canPickOrCapture: Boolean,
+    val canShareLocation: Boolean,
+    val onGallery: () -> Unit,
+    val onDocument: () -> Unit,
+    val onLocation: () -> Unit,
+    val onCamera: () -> Unit,
+)
+
 @Composable
-internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, composer: ComposerState,
-                                enabled: Boolean, busy: Boolean, onBusy: (Boolean) -> Unit, authorized: () -> Boolean,
-                                onAttachment: (AttachmentDraft) -> Unit, onRemove: (String) -> Unit, onLocation: (SharedLocation?) -> Unit) {
+internal fun MediaComposerTools(
+    session: SessionRecord,
+    conversationId: Int,
+    composer: ComposerState,
+    enabled: Boolean,
+    busy: Boolean,
+    onBusy: (Boolean) -> Unit,
+    authorized: () -> Boolean,
+    onAttachment: (AttachmentDraft) -> Unit,
+    onRemove: (String) -> Unit,
+    onLocation: (SharedLocation?) -> Unit,
+    content: @Composable (mediaActions: ComposerMediaActions, draftControls: @Composable () -> Unit) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val latest by rememberUpdatedState(composer)
     val permitted by rememberUpdatedState(authorized)
     val allowed by rememberUpdatedState(enabled)
+    val latestBusy by rememberUpdatedState(busy)
     var error by remember(session, conversationId) { mutableStateOf<String?>(null) }
     var job by remember(session, conversationId) { mutableStateOf<Job?>(null) }
     var locationDialog by remember(session, conversationId) { mutableStateOf(false) }
     var lat by remember(session, conversationId) { mutableStateOf("") }
     var lon by remember(session, conversationId) { mutableStateOf("") }
     val draftPreviews = remember(session, conversationId) { mutableStateMapOf<String, Bitmap>() }
-    LaunchedEffect(composer.attachments.map { it.key }) {
+    val cameraDirectory = java.io.File(context.cacheDir, "phase7-camera")
+    val mediaAuthority = context.packageName + ".mediafiles"
+    val observedCameraDrafts = remember(session, conversationId) { mutableSetOf<String>() }
+    var cameraFile by remember(session, conversationId) { mutableStateOf<java.io.File?>(null) }
+    LaunchedEffect(session, conversationId, composer.attachments.map { it.key }) {
         val keys = composer.attachments.map { it.key }.toSet()
         draftPreviews.keys.toList().filterNot { it in keys }.forEach { draftPreviews.remove(it) }
-        val retainedUris = composer.attachments.map { it.uri }
-        withContext(Dispatchers.IO) {
-            java.io.File(context.cacheDir, "phase7-camera").listFiles()
-                ?.filter { file -> file.name.startsWith("capture-") && retainedUris.none { it.contains(file.name) } }
-                ?.forEach { it.delete() }
+        val retained = composer.attachments.mapNotNull { draft ->
+            val uri = draft.localUri
+            val path = uri.pathSegments
+            path.lastOrNull()?.takeIf {
+                uri.authority == mediaAuthority && path.size == 2 && path.first() == "camera_capture" &&
+                    it.startsWith("capture-") && java.io.File(it).name == it
+            }
+        }.toSet()
+        // Clean only drafts observed in this conversation. Other chats may still need their captures.
+        val removed = observedCameraDrafts - retained
+        observedCameraDrafts.clear()
+        observedCameraDrafts.addAll(retained)
+        if (removed.isNotEmpty()) withContext(Dispatchers.IO) {
+            removed.forEach { java.io.File(cameraDirectory, it).delete() }
         }
     }
     var locationRequest by remember(session, conversationId) { mutableStateOf(0) }
@@ -82,10 +117,17 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         if (grants.values.any { it }) useRecentLocation() else error = "Location permission denied. Enter coordinates manually."
     }
-    fun selectFiles(uris: List<android.net.Uri>) {
-        if (uris.isEmpty() || !allowed || !permitted() || latest.sending || latest.uncertain || job?.isActive == true) return
+    fun selectFiles(uris: List<android.net.Uri>, capture: java.io.File? = null) {
+        if (uris.isEmpty() || !allowed || !permitted() || latest.sending || latest.uncertain || job?.isActive == true) {
+            if (capture != null) {
+                cameraFile = null
+                capture.delete()
+            }
+            return
+        }
         onBusy(true); error = null
         job = scope.launch {
+            var captureHandedOff = false
             try {
                 val limits = AttachmentClient.capabilities(session)
                 if (!limits.enabled) throw AttachmentFailure("Attachments are disabled on the backend.")
@@ -95,6 +137,7 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                 for (uri in uris.distinctBy { it.normalizeScheme().toString() }) {
                     if (!permitted() || !allowed) break
                     val item = AttachmentClient.inspect(context.applicationContext, uri, limits, count, total)
+                    if (!permitted() || !allowed) break
                     if (!keys.add(item.key)) {
                         error = "${item.fileName} is already selected."
                         continue
@@ -105,12 +148,19 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                         if (thumbnail != null) draftPreviews[item.key] = thumbnail
                     }
                     onAttachment(item)
+                    if (capture != null) captureHandedOff = true
                     count++
                     total += item.fileSize
                 }
             } catch (c: CancellationException) { throw c }
             catch (e: Exception) { error = (e as? AttachmentFailure)?.message ?: "Unable to select this file." }
-            finally { onBusy(false) }
+            finally {
+                if (capture != null) {
+                    if (!captureHandedOff) capture.delete()
+                    if (cameraFile === capture) cameraFile = null
+                }
+                onBusy(false)
+            }
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -119,17 +169,29 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
         }
         selectFiles(uris)
     }
-    var cameraFile by remember(session, conversationId) { mutableStateOf<java.io.File?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         val file = cameraFile
-        cameraFile = null
         if (success && file != null && file.exists() && file.length() > 0 && allowed && permitted()) {
-            val uri = androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".mediafiles", file)
-            selectFiles(listOf(uri))
-        } else file?.delete()
+            val uri = androidx.core.content.FileProvider.getUriForFile(context, mediaAuthority, file)
+            // The launcher owns the file until validation hands it off to a deferred draft.
+            selectFiles(listOf(uri), file)
+        } else {
+            cameraFile = null
+            file?.delete()
+        }
     }
-    LaunchedEffect(enabled) { if (!enabled) { locationDialog = false; job?.cancel() } }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+    DisposableEffect(session, conversationId) {
+        // Only an in-progress capture is owned by this launcher on disposal.
+        onDispose { cameraFile?.delete() }
+    }
+    LaunchedEffect(enabled) {
+        if (!enabled) {
+            locationDialog = false
+            job?.cancel()
+            if (!permitted()) draftPreviews.clear()
+        }
+    }
+    val draftControls: @Composable () -> Unit = {
         if (composer.attachments.isNotEmpty()) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("${composer.attachments.size} files · ${composer.attachments.sumOf { it.fileSize } / 1024} KB", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
@@ -148,7 +210,12 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
                         modifier = Modifier.size(48.dp).padding(end = 4.dp), contentScale = ContentScale.Crop)
                 }
                 Column(Modifier.weight(1f)) {
-                    Text(item.fileName, maxLines = 1, style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        text = item.fileName,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     if (item.status != AttachmentDraftStatus.Selected) {
                         Text(
                             item.error ?: item.status.name.replaceFirstChar { it.lowercase() },
@@ -185,32 +252,50 @@ internal fun MediaComposerTools(session: SessionRecord, conversationId: Int, com
             TextButton(onClick = { job?.cancel(); error = "Transfer cancelled. Unclaimed uploads expire on the server." }) { Text("Cancel transfer") }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-        Row {
-            TextButton(enabled = enabled && !busy && cameraFile == null && composer.location == null && !composer.uncertain, onClick = {
-                picker.launch(arrayOf("image/jpeg", "image/png", "image/webp", "application/pdf", "text/plain",
+    }
+
+    // Location can replace an existing location draft and does not share the camera-file guard.
+    fun canPickOrCapture() = allowed && !latestBusy && cameraFile == null && latest.location == null && !latest.uncertain
+    fun canShareLocation() = allowed && !latestBusy && latest.attachments.isEmpty() && !latest.uncertain
+
+    // Keep launchers here and recheck the current eligibility when a panel action is invoked.
+    fun launchPicker(mimeTypes: Array<String>) {
+        if (canPickOrCapture() && permitted()) picker.launch(mimeTypes)
+    }
+    content(
+        ComposerMediaActions(
+            canPickOrCapture = canPickOrCapture(),
+            canShareLocation = canShareLocation(),
+            onGallery = { launchPicker(arrayOf("image/jpeg", "image/png", "image/webp")) },
+            onDocument = {
+                launchPicker(arrayOf(
+                    "application/pdf",
+                    "text/plain",
                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"))
-            }) { Text("Attach files") }
-            TextButton(enabled = enabled && !busy && cameraFile == null && composer.location == null && !composer.uncertain, onClick = {
-                if (!permitted()) return@TextButton
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                ))
+            },
+            onLocation = openLocation@{
+                if (!canShareLocation() || !permitted()) return@openLocation
+                lat = latest.location?.latitude?.toString().orEmpty()
+                lon = latest.location?.longitude?.toString().orEmpty()
+                locationRequest = 0
+                error = null
+                locationDialog = true
+            },
+            onCamera = capture@{
+                if (!canPickOrCapture() || !permitted()) return@capture
                 runCatching {
-                    val directory = java.io.File(context.cacheDir, "phase7-camera").apply { mkdirs() }
-                    // Remove abandoned captures from previous process sessions.
-                    val retainedUris = latest.attachments.map { it.uri }
-                    directory.listFiles()?.filter { file ->
-                        file.name.startsWith("capture-") && retainedUris.none { it.contains(file.name) }
-                    }?.forEach { it.delete() }
-                    val file = java.io.File.createTempFile("capture-", ".jpg", directory)
+                    cameraDirectory.mkdirs()
+                    val file = java.io.File.createTempFile("capture-", ".jpg", cameraDirectory)
                     cameraFile = file
-                    camera.launch(androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".mediafiles", file))
+                    camera.launch(androidx.core.content.FileProvider.getUriForFile(context, mediaAuthority, file))
                 }.onFailure { cameraFile?.delete(); cameraFile = null; error = "Camera unavailable." }
-            }) { Text("Camera") }
-            TextButton(enabled = enabled && !busy && composer.attachments.isEmpty() && !composer.uncertain, onClick = {
-                lat = composer.location?.latitude?.toString().orEmpty(); lon = composer.location?.longitude?.toString().orEmpty(); locationRequest = 0; error = null; locationDialog = true
-            }) { Text("Location") }
-        }
-    }
+            },
+        ),
+        draftControls,
+    )
     if (locationDialog) {
         val point = lat.toDoubleOrNull()?.let { a -> lon.toDoubleOrNull()?.let { b -> SharedLocation(a,b) } }?.takeIf { it.isValid() }
         AlertDialog(onDismissRequest = { locationDialog = false }, title = { Text("Share static location") },
