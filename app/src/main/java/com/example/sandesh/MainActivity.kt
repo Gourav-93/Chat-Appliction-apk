@@ -27,14 +27,25 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -60,12 +71,16 @@ import com.example.sandesh.data.conversations.ConversationActionResult
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
@@ -74,12 +89,10 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.data.auth.SecureSessionStore
 import com.example.sandesh.model.ConversationSummary
-import com.example.sandesh.ui.auth.CardBackground
+import com.example.sandesh.ui.auth.LightAuthLayout
 import com.example.sandesh.ui.auth.LoginScreenLayout
 import com.example.sandesh.ui.auth.MobileNumberScreen
 import com.example.sandesh.ui.auth.OtpVerificationScreen
-import com.example.sandesh.ui.auth.RoyalBlue
-import com.example.sandesh.ui.auth.SecondaryText
 import com.example.sandesh.ui.auth.SendOtpClient
 import com.example.sandesh.ui.auth.SendOtpViewModel
 import com.example.sandesh.ui.auth.SendOtpViewModel.AuthenticationState
@@ -99,6 +112,9 @@ import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.ui.chats.NewChatScreen
 import com.example.sandesh.ui.chats.NewChatUiState
 import com.example.sandesh.ui.chats.NewChatViewModel
+import com.example.sandesh.ui.theme.ChatsCharcoal
+import com.example.sandesh.ui.theme.ChatsDarkAccent
+import com.example.sandesh.ui.theme.ChatsTeal
 import com.example.sandesh.ui.theme.SandeshTheme
 
 class MainActivity : ComponentActivity() {
@@ -114,29 +130,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val defaultSystemBars = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        enableEdgeToEdge(statusBarStyle = defaultSystemBars, navigationBarStyle = defaultSystemBars)
+        val darkSystemBars = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        // Older authentication navigation bars need a dark scrim when dark icons are unavailable.
+        val lightAuthSystemBars = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
+        val lightDashboardSystemBars = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        fun systemBarsFor(state: AuthenticationState?, darkTheme: Boolean): SystemBarStyle = when (state) {
+            is AuthenticationState.Authenticated -> if (darkTheme) darkSystemBars else lightDashboardSystemBars
+            AuthenticationState.LoggingOut -> if (darkTheme) darkSystemBars else lightAuthSystemBars
+            else -> lightAuthSystemBars
+        }
+
         val otpFlow = sendOtp
+        val preferences = LocalUiPreferences(applicationContext)
+        val initialDarkTheme = preferences.darkTheme()
+        val initialSystemBars = systemBarsFor(otpFlow?.authenticationState, initialDarkTheme)
+        enableEdgeToEdge(statusBarStyle = initialSystemBars, navigationBarStyle = initialSystemBars)
         val newChatFlow = ViewModelProvider(this)[NewChatViewModel::class.java]
         val chatFlow = ViewModelProvider(this)[ChatViewModel::class.java]
         setContent {
-            val preferences = remember { LocalUiPreferences(applicationContext) }
-            var darkTheme by remember { mutableStateOf(preferences.darkTheme()) }
+            var darkTheme by remember { mutableStateOf(initialDarkTheme) }
             val state = otpFlow?.authenticationState
-            val authenticated = state is AuthenticationState.Authenticated
-            val effectiveDark = if (authenticated) darkTheme else true
-            val showLightAuth = when (state) {
-                null, is AuthenticationState.Unauthenticated, AuthenticationState.Authenticating -> true
-                else -> false
+            val effectiveDark = when (state) {
+                is AuthenticationState.Authenticated, AuthenticationState.LoggingOut -> darkTheme
+                else -> true
             }
-            LaunchedEffect(effectiveDark, showLightAuth) {
-                val style = when {
-                    // Older navigation bars use the dark scrim when dark icons are unavailable.
-                    showLightAuth -> SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
-                    effectiveDark -> defaultSystemBars
-                    else -> SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
-                }
-                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            val systemBars = systemBarsFor(state, darkTheme)
+            LaunchedEffect(systemBars) {
+                enableEdgeToEdge(statusBarStyle = systemBars, navigationBarStyle = systemBars)
             }
             SandeshTheme(darkTheme = effectiveDark, dynamicColor = false) {
                 val snackbar = remember { SnackbarHostState() }
@@ -257,7 +277,7 @@ private fun AuthenticationContent(
         AuthenticationState.Restoring -> SessionProgress(padding, R.string.login_session_restoring)
         AuthenticationState.Saving -> SessionProgress(padding, R.string.login_session_saving)
         AuthenticationState.Invalidating -> SessionProgress(padding, R.string.login_session_invalidating)
-        AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress)
+        AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress, darkTheme = darkTheme)
         is AuthenticationState.Authenticated -> {
             val context = LocalContext.current.applicationContext
             val contactNames = remember(state.session) {
@@ -607,6 +627,7 @@ private fun AuthenticationContent(
             PrivacyDialogs(state.session, privacy, sendOtp, onGrant = { acceptGrant(it) }, onExit = { exitPrivacy() })
             if (showLogoutConfirmation && !showNewChat && selectedChat == null) {
                 LogoutConfirmationDialog(
+                    darkTheme = darkTheme,
                     onCancel = { showLogoutConfirmation = false },
                     onConfirm = {
                         showLogoutConfirmation = false
@@ -620,19 +641,21 @@ private fun AuthenticationContent(
 }
 
 @Composable
-private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit) {
+private fun LogoutConfirmationDialog(darkTheme: Boolean, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val foregroundColor = if (darkTheme) colors.onSurface else ChatsCharcoal
     AlertDialog(
         onDismissRequest = onCancel,
-        containerColor = CardBackground,
-        titleContentColor = Color.White,
-        textContentColor = SecondaryText,
+        containerColor = if (darkTheme) colors.surfaceVariant else Color.White,
+        titleContentColor = foregroundColor,
+        textContentColor = colors.onSurfaceVariant,
         title = { Text(stringResource(R.string.login_logout_title)) },
         text = { Text(stringResource(R.string.login_logout_message)) },
         dismissButton = {
             TextButton(
                 onClick = onCancel,
                 modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = SecondaryText)
+                colors = ButtonDefaults.textButtonColors(contentColor = foregroundColor)
             ) {
                 Text(stringResource(R.string.login_logout_cancel))
             }
@@ -641,7 +664,7 @@ private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit
             Button(
                 onClick = onConfirm,
                 modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
             ) {
                 Text(stringResource(R.string.login_logout_action))
             }
@@ -650,14 +673,33 @@ private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit
 }
 
 @Composable
-private fun SessionProgress(padding: PaddingValues, title: Int) {
-    LoginScreenLayout(padding) {
-        Text(
-            text = stringResource(title),
-            color = Color.White,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-        )
-        CircularProgressIndicator(color = RoyalBlue)
+private fun SessionProgress(padding: PaddingValues, title: Int, darkTheme: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (darkTheme) colors.surface else Color.White)
+            .padding(padding)
+            .consumeWindowInsets(padding)
+            .imePadding(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = stringResource(title),
+                color = if (darkTheme) colors.onSurface else ChatsCharcoal,
+                style = MaterialTheme.typography.bodyLarge,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+            )
+            CircularProgressIndicator(color = if (darkTheme) ChatsDarkAccent else ChatsTeal)
+        }
     }
 }
 
@@ -674,23 +716,37 @@ private fun StorageRecoveryScreen(padding: PaddingValues, sendOtp: SendOtpViewMo
         Recovery.Save -> R.string.login_session_retry_save
         Recovery.Invalidate -> R.string.login_session_retry_clear
     }
-    LoginScreenLayout(padding) {
-        VerificationHeading(
-            title = stringResource(R.string.login_session_recovery_title),
-            subtitle = stringResource(message)
+    LightAuthLayout(padding) {
+        val colors = MaterialTheme.colorScheme
+        Text(
+            text = stringResource(R.string.login_session_recovery_title),
+            modifier = Modifier.fillMaxWidth().semantics { heading() },
+            color = colors.onBackground,
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = stringResource(message),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 28.dp),
+            color = colors.onBackground.copy(alpha = 0.8f),
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center
         )
         Button(
             onClick = sendOtp::retryStorage,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+            shape = RoundedCornerShape(24.dp),
+            elevation = null,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary)
         ) {
-            Text(stringResource(retry))
+            Text(stringResource(retry), fontWeight = FontWeight.Medium)
         }
         if (reason != Recovery.Invalidate) {
             TextButton(
                 onClick = sendOtp::discardStoredSession,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = SecondaryText)
+                colors = ButtonDefaults.textButtonColors(contentColor = colors.primary)
             ) {
                 Text(stringResource(R.string.login_session_discard))
             }
