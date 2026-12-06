@@ -3,6 +3,11 @@ package com.example.sandesh.ui.chats
 
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -54,6 +59,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -115,6 +121,9 @@ import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -290,10 +299,9 @@ internal fun ChatScreen(
                                 history.restricted || (selection.isLocked && !privacyAuthorized) -> null
                                 history.fromCache -> "Offline - saved history"
                                 !connected -> "Live connection unavailable"
-                                participantActivity.typing -> "Typing…"
                                 presence?.isOnline == true -> onlineStatus
                                 presence?.isOnline == false -> presence.lastSeenAt?.let { raw ->
-                                    parseServerDate(raw)?.let { date ->
+                                    parseLastSeenDate(raw)?.let { date ->
                                         "Last seen " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(date)
                                     }
                                 } ?: "Offline"
@@ -394,6 +402,25 @@ internal fun ChatScreen(
                 .background(messageAreaColor),
         ) {
             val horizontalPadding = 12.dp
+            val typingFooterHeight = 32.dp
+            val footerHeightPx = with(LocalDensity.current) { typingFooterHeight.roundToPx() }
+            val historyHeightPx = constraints.maxHeight
+            val latestMessageId = history.messages.lastOrNull()?.id
+            val nearLatestMessage by remember(listState, latestMessageId, historyHeightPx, footerHeightPx) {
+                derivedStateOf {
+                    val layout = listState.layoutInfo
+                    val latest = layout.visibleItemsInfo.lastOrNull { it.key == latestMessageId }
+                    // Use the same cutoff before and after reserving footer space so the resize cannot hide the bubble.
+                    val endWithFooter = historyHeightPx - layout.beforeContentPadding - footerHeightPx
+                    latest != null && latest.offset < endWithFooter &&
+                            latest.offset + latest.size <= endWithFooter + 2 * footerHeightPx
+                }
+            }
+            val showTypingFooter = participantActivity.typing && connected && !history.fromCache &&
+                    !history.restricted && (!selection.isLocked || privacyAuthorized) && blockControl.canCompose &&
+                    !history.isLoading && history.loadedPage > 0 && historyHeightPx >= 2 * footerHeightPx &&
+                    (if (latestMessageId == null) history.error == null else nearLatestMessage)
+            val footerSpace = if (showTypingFooter) typingFooterHeight else 0.dp
 
             when {
                 history.isLoading -> CircularProgressIndicator(
@@ -410,18 +437,19 @@ internal fun ChatScreen(
                     action = onRetry,
                     modifier = Modifier.align(Alignment.Center),
                 )
-                history.messages.isEmpty() -> ChatStatus(
-                    message = stringResource(R.string.chat_empty),
-                    action = null,
-                    modifier = Modifier.align(Alignment.Center),
-                )
+                history.messages.isEmpty() -> Box(
+                    modifier = Modifier.fillMaxSize().padding(bottom = footerSpace),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    ChatStatus(message = stringResource(R.string.chat_empty), action = null)
+                }
                 else -> {
                     val currentUserId = session.userId
                     // Leave a gutter opposite the bubble, including in split-screen and narrow windows.
                     val bubbleMaxWidth = ((maxWidth - horizontalPadding * 2f) * 0.86f).coerceIn(0.dp, 320.dp)
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier.fillMaxSize().padding(bottom = footerSpace),
                         contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -485,6 +513,16 @@ internal fun ChatScreen(
                         }
                     }
                 }
+            }
+            if (showTypingFooter) {
+                TypingIndicator(
+                    displayName = displayName,
+                    darkTheme = darkTheme,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .height(typingFooterHeight)
+                        .padding(start = horizontalPadding, bottom = 4.dp),
+                )
             }
         }
     }
@@ -558,6 +596,38 @@ private fun DateSeparator(label: String, darkTheme: Boolean) {
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
                 style = MaterialTheme.typography.labelMedium,
             )
+        }
+    }
+}
+
+@Composable
+private fun TypingIndicator(displayName: String, darkTheme: Boolean, modifier: Modifier = Modifier) {
+    val description = stringResource(R.string.chat_participant_typing, displayName)
+    val dotColor = if (darkTheme) ChatsDarkAccent else ChatsTeal
+    val transition = rememberInfiniteTransition(label = "typingDots")
+    val phase = transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 1_050, easing = LinearEasing)),
+        label = "typingPhase",
+    )
+    Surface(
+        modifier = modifier.semantics { contentDescription = description },
+        shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 5.dp, bottomEnd = 16.dp),
+        color = if (darkTheme) MaterialTheme.colorScheme.surface else Color.White,
+    ) {
+        Canvas(Modifier.padding(horizontal = 10.dp, vertical = 6.dp).size(width = 34.dp, height = 16.dp)) {
+            // Read the phase only during drawing. All three dots stay visible with animations disabled.
+            val cycle = phase.value
+            repeat(3) { index ->
+                val pulse = (1f + cos((cycle - index / 3f) * (2f * PI.toFloat()))) / 2f
+                drawCircle(
+                    color = dotColor,
+                    radius = 2.5.dp.toPx(),
+                    center = Offset(center.x + (index - 1) * 10.dp.toPx(), center.y - pulse * 2.dp.toPx()),
+                    alpha = 0.72f + pulse * 0.28f,
+                )
+            }
         }
     }
 }
@@ -1325,22 +1395,28 @@ private fun ChatStatus(
     }
 }
 
-private fun parseServerDate(value: String): Date? {
+// The current backend sends offsetless Last Seen values in Asia/Kolkata.
+private fun parseLastSeenDate(value: String): Date? =
+    parseServerDate(value, offsetlessTimeZoneId = "Asia/Kolkata")
+
+private fun parseServerDate(value: String, offsetlessTimeZoneId: String = "UTC"): Date? {
     val match = Regex(
         """^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$"""
     ).matchEntire(value.trim()) ?: return null
     val base = match.groupValues[1]
     val fraction = match.groupValues[2].padEnd(3, '0').take(3)
-    val zone = match.groupValues[3].ifBlank { "Z" }.let {
+    val zone = match.groupValues[3].let {
         if (it.length == 5 && (it.startsWith("+") || it.startsWith("-"))) {
             it.substring(0, 3) + ":" + it.substring(3)
         } else {
             it
         }
     }
+    val zonePattern = if (zone.isEmpty()) "" else "XXX"
     return runCatching {
-        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).apply {
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS$zonePattern", Locale.US).apply {
             isLenient = false
+            if (zone.isEmpty()) timeZone = TimeZone.getTimeZone(offsetlessTimeZoneId)
         }.parse("$base.$fraction$zone")
     }.getOrNull()
 }

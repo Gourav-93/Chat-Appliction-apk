@@ -85,6 +85,7 @@
     <string name="chat_back">Back</string>
     <string name="chat_options">Chat options</string>
     <string name="chat_open_contact_info">Open contact info</string>
+    <string name="chat_participant_typing">%1$s is typing</string>
     <string name="chat_restricted">This conversation requires privacy access that is not available.</string>
     <string name="chat_empty">No messages yet.</string>
     <string name="chat_load_older">Load older messages</string>
