@@ -393,10 +393,29 @@ class NewChatViewModelTest {
         assertEquals(1, gateway.inviteCalls)
     }
 
-    private fun viewModel(gateway: NewChatGateway): NewChatViewModel =
+    @Test
+    fun productionDisabledInvitationPreviewNeverCallsBackend() {
+        val gateway = FakeGateway()
+        val vm = viewModel(gateway, invitationEnabled = false)
+        vm.bind(session)
+        vm.updateMobileNumber("9123456789")
+        vm.search(session)
+        assertEquals(NewChatUiState.UserNotFound, vm.state)
+
+        vm.invite(session)
+
+        assertEquals(NewChatUiState.UserNotFound, vm.state)
+        assertEquals(0, gateway.inviteCalls)
+    }
+
+    private fun viewModel(
+        gateway: NewChatGateway,
+        invitationEnabled: Boolean = true,
+    ): NewChatViewModel =
         NewChatViewModel(
             gateway = gateway,
             scopeOverride = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            invitationEnabled = { invitationEnabled },
         )
 
     private class FakeGateway(

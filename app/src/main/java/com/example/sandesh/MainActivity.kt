@@ -32,8 +32,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -51,9 +54,11 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import com.example.sandesh.data.preferences.LocalUiPreferences
 import com.example.sandesh.data.preferences.LocalContactNames
 import androidx.compose.runtime.collectAsState
@@ -117,6 +122,8 @@ import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsTeal
 import com.example.sandesh.ui.theme.SandeshTheme
+
+internal fun isExpandedChatLayout(widthDp: Int): Boolean = widthDp >= 840
 
 class MainActivity : ComponentActivity() {
     private val sendOtp by lazy { localSendOtpViewModel() }
@@ -366,6 +373,11 @@ private fun AuthenticationContent(
             LaunchedEffect(signalRState) {
                 if (signalRState != SessionSignalRConnectionState.Connected && privacy.grant != null) exitPrivacy()
             }
+            // Android backgrounding is the native equivalent of the web pagehide privacy boundary.
+            // Fail closed before private content can remain visible in Recents or after screen unlock.
+            LaunchedEffect(foreground) {
+                if (!foreground && privacy.grant != null) exitPrivacy()
+            }
             // Renew only after real user interaction, never because a message or poll arrived.
             val activeToken = privacy.grant?.token
             val activeDeadline = privacy.grant?.deadline
@@ -377,6 +389,7 @@ private fun AuthenticationContent(
             }
             LaunchedEffect(state.session, activeToken) {
                 if (activeToken != null) {
+                    val renewalFence = PrivacyRenewalFence(state.session, activeToken)
                     var lastSent = SystemClock.elapsedRealtime()
                     var acknowledgedInteraction = latestInteraction
                     while (privacy.grant?.token == activeToken) {
@@ -389,7 +402,9 @@ private fun AuthenticationContent(
                             try {
                                 val response = PrivacyClient.request(state.session, "POST", "/api/privacy/activity",
                                     JSONObject().put("token", activeToken).put("inactiveMilliseconds", (now - interaction).coerceAtLeast(0L)))
-                                if (privacy.grant?.token != activeToken) break
+                                val authenticatedSession =
+                                    (sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session
+                                if (!renewalFence.accepts(authenticatedSession, privacy.grant, latestForeground)) break
                                 val renewed = PrivacyClient.grant(requireNotNull(response), activeToken)
                                 PrivacyMemory.set(state.session, renewed)
                                 privacy.grant = renewed
@@ -423,6 +438,25 @@ private fun AuthenticationContent(
             val mediaGateway = remember(sendOtp) {
                 com.example.sandesh.ui.chats.MediaSendGateway { session, conversationId, text, operationId, replyId, ids, location ->
                     sendOtp.sendTextMessage(session, conversationId, text, operationId, replyId, ids, location)
+                }
+            }
+            val attachmentTransferGateway = remember(context) {
+                object : com.example.sandesh.ui.chats.AttachmentTransferGateway {
+                    override suspend fun capabilities(session: SecureSessionStore.SessionRecord) =
+                        com.example.sandesh.data.attachments.AttachmentClient.capabilities(session)
+
+                    override suspend fun upload(
+                        session: SecureSessionStore.SessionRecord,
+                        conversationId: Int,
+                        draft: com.example.sandesh.data.attachments.AttachmentDraft,
+                        limits: com.example.sandesh.data.attachments.AttachmentCapabilities,
+                        remainingBytes: Long,
+                    ) = com.example.sandesh.data.attachments.AttachmentClient.upload(
+                        context, session, conversationId, draft, limits, remainingBytes
+                    )
+
+                    override suspend fun cancel(session: SecureSessionStore.SessionRecord, attachmentId: String) =
+                        com.example.sandesh.data.attachments.AttachmentClient.cancel(session, attachmentId)
                 }
             }
             val mutationGateway = remember(sendOtp) {
@@ -524,6 +558,61 @@ private fun AuthenticationContent(
                 title = { Text("Chat update") }, text = { Text(notice) },
                 confirmButton = { TextButton(onClick = { chatActionNotice = null }) { Text("OK") } }) }
             val privateAuthorized = privacy.grant?.valid() == true
+            val expandedLayout = isExpandedChatLayout(LocalConfiguration.current.screenWidthDp)
+            val dashboardPane: @Composable (Modifier) -> Unit = { paneModifier ->
+                dashboardStateHolder.SaveableStateProvider(key = "dashboard-${state.session.userId}") {
+                    ChatListScreen(
+                        contentPadding = padding,
+                        modifier = paneModifier,
+                        session = state.session,
+                        dashboardState = dashboardState,
+                        isSessionCurrent = {
+                            val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                            current != null && current.session === state.session &&
+                                System.currentTimeMillis() < current.session.expiresAtMillis &&
+                                SystemClock.elapsedRealtime() < current.elapsedDeadline &&
+                                sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+                        },
+                        chatMutationInProgress = chatActionBusy,
+                        onLogout = { showLogoutConfirmation = true },
+                        onBlockedUsers = {
+                            if (expandedLayout) chat.closeConversation()
+                            showBlockedUsers = true
+                        },
+                        darkTheme = darkTheme,
+                        onToggleTheme = onToggleTheme,
+                        contactAlias = contactNames::get,
+                        onUnauthorized = { sendOtp.onConversationUnauthorized(state.session) },
+                        onNewChat = {
+                            if (!showNewChat) {
+                                if (expandedLayout) chat.closeConversation()
+                                showNewChat = true
+                            }
+                        },
+                        onConversationSelected = { conversation ->
+                            val current = chat.selection
+                            if (current == null || (expandedLayout && current.conversationId != conversation.conversationId)) {
+                                chat.openConversation(
+                                    state.session, conversation, historyGateway,
+                                    privacyAuthorized = conversation.isLocked && privateAuthorized,
+                                )
+                            }
+                        },
+                        refreshKey = dashboardRefresh,
+                        liveRevision = contentRevision.version,
+                        sensitiveRevision = dashboardSensitiveRevision,
+                        loadConversations = sendOtp::loadConversations,
+                        performAction = sendOtp::performConversationAction,
+                        highlightedConversationId = highlightedConversationId,
+                        signalRState = signalRState,
+                        privacy = privacy,
+                        onExitPrivacy = { exitPrivacy() },
+                        onRevealGrant = { grant -> acceptGrant(grant) },
+                        onDiscardGrant = { grant -> sendOtp.revokePrivacy(state.session, grant) },
+                        onPrivacyInteraction = onInteraction,
+                    )
+                }
+            }
             LaunchedEffect(selectedChat, chat.history.restricted) {
                 if (selectedChat?.isLocked == true && chat.history.restricted) exitPrivacy()
             }
@@ -545,8 +634,10 @@ private fun AuthenticationContent(
                         typingAllowed = blockControl.canCompose,
                         privacyAuthorized = privateAuthorized,
                     )
-                    ChatScreen(
+                    val chatPane: @Composable (Modifier) -> Unit = { paneModifier ->
+                        ChatScreen(
                         contentPadding = padding,
+                        modifier = paneModifier,
                         session = state.session,
                         selection = selectedChat,
                         blockControl = blockControl,
@@ -573,7 +664,11 @@ private fun AuthenticationContent(
                         receipts = activity.receipts,
                         connected = signalRState == SessionSignalRConnectionState.Connected,
                         onDraftChange = { value -> onInteraction(); chat.updateDraft(value) },
-                        onSend = { if (blockControl.canCompose) chat.submitComposer(sendGateway, mutationGateway, mediaGateway) },
+                        onSend = {
+                            if (blockControl.canCompose) {
+                                chat.submitComposer(sendGateway, mutationGateway, mediaGateway, attachmentTransferGateway)
+                            }
+                        },
                         mediaAuthorized = { sendOtp.canUseMedia(state.session) && chat.selection == selectedChat && !chat.history.restricted && (!selectedChat.isLocked || privateAuthorized) },
                         onAttachment = { if (blockControl.canCompose) chat.addAttachment(state.session, selectedChat.conversationId, it) },
                         onRemoveAttachment = chat::removeAttachment,
@@ -593,6 +688,16 @@ private fun AuthenticationContent(
                         onRetry = chat::retry,
                         onLoadOlder = chat::loadOlder,
                     )
+                    }
+                    if (expandedLayout) {
+                        Row(Modifier.fillMaxSize()) {
+                            dashboardPane(Modifier.weight(0.40f).fillMaxHeight().widthIn(min = 320.dp))
+                            VerticalDivider(Modifier.fillMaxHeight())
+                            chatPane(Modifier.weight(0.60f).fillMaxHeight())
+                        }
+                    } else {
+                        chatPane(Modifier.fillMaxSize())
+                    }
                 }
                 showBlockedUsers -> {
                     BlockedUsersScreen(padding, state.session, sendOtp, activity.presenceRevision, foreground,
@@ -608,52 +713,24 @@ private fun AuthenticationContent(
                         onBack = closeNewChat,
                     )
                 }
-                else -> dashboardStateHolder.SaveableStateProvider(
-                    key = "dashboard-${state.session.userId}"
-                ) {
-                    ChatListScreen(
-                        contentPadding = padding,
-                        session = state.session,
-                        dashboardState = dashboardState,
-                        isSessionCurrent = {
-                            val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
-                            current != null && current.session === state.session &&
-                                System.currentTimeMillis() < current.session.expiresAtMillis &&
-                                SystemClock.elapsedRealtime() < current.elapsedDeadline &&
-                                sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
-                        },
-                        chatMutationInProgress = chatActionBusy,
-                        onLogout = { showLogoutConfirmation = true },
-                        onBlockedUsers = { showBlockedUsers = true },
-                        darkTheme = darkTheme,
-                        onToggleTheme = onToggleTheme,
-                        contactAlias = contactNames::get,
-                        onUnauthorized = {
-                            sendOtp.onConversationUnauthorized(state.session)
-                        },
-                        onNewChat = {
-                            if (!showNewChat) showNewChat = true
-                        },
-                        onConversationSelected = { conversation ->
-                            if (chat.selection == null) {
-                                chat.openConversation(
-                                    state.session, conversation, historyGateway, privacyAuthorized = conversation.isLocked && privateAuthorized
+                else -> {
+                    if (expandedLayout) {
+                        Row(Modifier.fillMaxSize()) {
+                            dashboardPane(Modifier.weight(0.40f).fillMaxHeight().widthIn(min = 320.dp))
+                            VerticalDivider(Modifier.fillMaxHeight())
+                            Box(
+                                modifier = Modifier.weight(0.60f).fillMaxHeight(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "Select a conversation to start chatting",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                        },
-                        refreshKey = dashboardRefresh,
-                        liveRevision = contentRevision.version,
-                        sensitiveRevision = dashboardSensitiveRevision,
-                        loadConversations = sendOtp::loadConversations,
-                        performAction = sendOtp::performConversationAction,
-                        highlightedConversationId = highlightedConversationId,
-                        signalRState = signalRState,
-                        privacy = privacy,
-                        onExitPrivacy = { exitPrivacy() },
-                        onRevealGrant = { grant -> acceptGrant(grant) },
-                        onDiscardGrant = { grant -> sendOtp.revokePrivacy(state.session, grant) },
-                        onPrivacyInteraction = onInteraction,
-                    )
+                        }
+                    } else {
+                        dashboardPane(Modifier.fillMaxSize())
+                    }
                 }
             }
 

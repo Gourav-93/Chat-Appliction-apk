@@ -183,6 +183,7 @@ internal class SessionSignalRCoordinator(
     private var lifecycleJob: Job? = null
     private var activeConnection: SessionSignalRConnection? = null
     private var activeConnectionGeneration = 0L
+    private val failedDeliveryIds = LinkedHashSet<Int>()
 
     val state = mutableState.asStateFlow()
 
@@ -322,6 +323,7 @@ internal class SessionSignalRCoordinator(
     }
 
     private fun resetActivity() {
+        failedDeliveryIds.clear()
         mutableActivity.value = ChatActivitySnapshot(presenceRevision = mutableActivity.value.presenceRevision + 1)
     }
 
@@ -342,6 +344,35 @@ internal class SessionSignalRCoordinator(
         val connection = currentConnection(expectedOwner) ?: return false
         val result = connection.markRead(id)
         return result && currentConnection(expectedOwner) === connection
+    }
+
+    suspend fun retryDeliveryReceipts(expectedOwner: SessionSignalROwner): Boolean {
+        val connection = currentConnection(expectedOwner) ?: return false
+        val ids = synchronized(lifecycleLock) {
+            if (owner?.matches(expectedOwner) != true) return false
+            failedDeliveryIds.toList()
+        }
+        if (ids.isEmpty()) return true
+        for (id in ids) {
+            if (currentConnection(expectedOwner) !== connection) return false
+            if (connection.markDelivered(id)) {
+                synchronized(lifecycleLock) {
+                    if (owner?.matches(expectedOwner) == true && activeConnection === connection) {
+                        failedDeliveryIds.remove(id)
+                    }
+                }
+            }
+        }
+        return synchronized(lifecycleLock) {
+            if (owner?.matches(expectedOwner) != true || activeConnection !== connection) false
+            else {
+                val remaining = failedDeliveryIds.isNotEmpty()
+                mutableActivity.value = mutableActivity.value.copy(
+                    receiptError = if (remaining) "Some delivery updates failed. You can retry receipts." else null,
+                )
+                !remaining
+            }
+        }
     }
 
     suspend fun setTyping(expectedOwner: SessionSignalROwner, id: Int, typing: Boolean): Boolean {
@@ -508,15 +539,30 @@ internal class SessionSignalRCoordinator(
                                         if (event.isCompleted || currentConnection(expectedOwner) !== connection) break
                                         when (delivery) {
                                             is Delivery.Public -> if (delivery.id !in acknowledged) {
-                                                // Idempotent on the server. Retry a transient failure once.
-                                                val success = connection.markDelivered(delivery.id) || run {
-                                                    delay(500)
-                                                    !event.isCompleted && currentConnection(expectedOwner) === connection &&
-                                                            connection.markDelivered(delivery.id)
+                                                val previouslyFailed = synchronized(lifecycleLock) {
+                                                    delivery.id in failedDeliveryIds
                                                 }
-                                                if (success) {
-                                                    acknowledged.add(delivery.id)
-                                                    if (acknowledged.size > 4096) acknowledged.remove(acknowledged.first())
+                                                if (!previouslyFailed) {
+                                                    // React records the first failure and waits for the
+                                                    // explicit activity retry action; reconnect alone does not
+                                                    // silently repeat an acknowledgement.
+                                                    val success = connection.markDelivered(delivery.id)
+                                                    synchronized(lifecycleLock) {
+                                                        if (generation == ownerGeneration && owner?.matches(expectedOwner) == true) {
+                                                            if (success) {
+                                                                failedDeliveryIds.remove(delivery.id)
+                                                            } else {
+                                                                failedDeliveryIds.add(delivery.id)
+                                                                mutableActivity.value = mutableActivity.value.copy(
+                                                                    receiptError = "Some delivery updates failed. You can retry receipts.",
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    if (success) {
+                                                        acknowledged.add(delivery.id)
+                                                        if (acknowledged.size > 4096) acknowledged.remove(acknowledged.first())
+                                                    }
                                                 }
                                             }
                                             is Delivery.Private -> connection.markPrivateDelivered(delivery.token)

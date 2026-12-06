@@ -70,6 +70,7 @@ internal data class ChatActivitySnapshot(
     val presenceRevision: Long = 0L,
     val receipts: Map<Int, MessageReceipt> = emptyMap(),
     val typing: Map<Int, TypingNotice> = emptyMap(),
+    val receiptError: String? = null,
 )
 
 internal sealed interface ChatActivityEvent {

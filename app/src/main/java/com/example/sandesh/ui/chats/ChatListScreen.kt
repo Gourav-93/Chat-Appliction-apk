@@ -252,6 +252,7 @@ private fun ConversationAction.allowedFor(conversation: ConversationSummary): Bo
 @Composable
 internal fun ChatListScreen(
     contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
     session: SessionRecord,
     dashboardState: ChatsDashboardState,
     isSessionCurrent: () -> Boolean,
@@ -781,7 +782,7 @@ internal fun ChatListScreen(
             onDismissRequest = { actionMenuId = null },
         ) {
             val settings = privacy?.settings
-            if (settings != null && privacy != null) {
+            if (settings != null) {
                 DropdownMenuItem(
                     text = { Text(if (conversation.isLocked) "Remove chat lock" else "Lock chat") },
                     onClick = {
@@ -887,7 +888,7 @@ internal fun ChatListScreen(
     }
 
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = modifier.fillMaxSize(),
         color = if (darkTheme) MaterialTheme.colorScheme.surface else Color.White,
         contentColor = if (darkTheme) MaterialTheme.colorScheme.onSurface else ChatsCharcoal,
     ) {

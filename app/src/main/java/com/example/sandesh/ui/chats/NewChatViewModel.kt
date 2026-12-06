@@ -19,6 +19,9 @@ import kotlinx.coroutines.launch
 private const val IndianCountryCode = "+91"
 private val IndianNationalNumber = Regex("[6-9][0-9]{9}")
 
+internal fun invitationPreviewEnabled(): Boolean =
+    com.example.sandesh.BuildConfig.DEBUG && com.example.sandesh.BuildConfig.ENABLE_INVITATION_PREVIEW
+
 internal sealed interface MobileNumberNormalization {
     data object Empty : MobileNumberNormalization
     data class Invalid(val message: String) : MobileNumberNormalization
@@ -126,6 +129,7 @@ private object DefaultNewChatGateway : NewChatGateway {
 internal class NewChatViewModel(
     private val gateway: NewChatGateway = DefaultNewChatGateway,
     private val scopeOverride: CoroutineScope? = null,
+    private val invitationEnabled: () -> Boolean = ::invitationPreviewEnabled,
 ) : ViewModel() {
     var mobileNumber by mutableStateOf("")
         private set
@@ -242,7 +246,7 @@ internal class NewChatViewModel(
     }
 
     fun invite(session: SessionRecord) {
-        if (!com.example.sandesh.BuildConfig.DEBUG || requestJob?.isActive == true) return
+        if (!invitationEnabled() || requestJob?.isActive == true) return
         val current = state
         if (current != NewChatUiState.UserNotFound &&
             !(current is NewChatUiState.InvitationPreview && !current.succeeded)) return

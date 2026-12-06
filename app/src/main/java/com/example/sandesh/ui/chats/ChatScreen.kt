@@ -67,6 +67,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -117,6 +120,7 @@ import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsMint
 import com.example.sandesh.ui.theme.ChatsTeal
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -126,10 +130,19 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlinx.coroutines.launch
 
+internal fun shouldAutoLoadOlder(
+    firstVisibleItemIndex: Int,
+    initialScrollComplete: Boolean,
+    hasMore: Boolean,
+    loading: Boolean,
+    error: String?,
+): Boolean = initialScrollComplete && firstVisibleItemIndex <= 2 && hasMore && !loading && error == null
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatScreen(
     contentPadding: PaddingValues,
+    modifier: Modifier = Modifier,
     session: SessionRecord,
     selection: ChatSelection,
     blockControl: ChatBlockControl,
@@ -157,7 +170,7 @@ internal fun ChatScreen(
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
     mediaAuthorized: () -> Boolean,
-    onAttachment: (com.example.sandesh.model.Attachment) -> Unit,
+    onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onLocation: (com.example.sandesh.model.SharedLocation?) -> Unit,
     privacyAuthorized: Boolean = false,
@@ -205,6 +218,8 @@ internal fun ChatScreen(
     val previousIdState = if (selection.isLocked) remember(selection.conversationId) { mutableStateOf<Int?>(null) }
     else rememberSaveable(selection.conversationId) { mutableStateOf<Int?>(null) }
     var previousLastId by previousIdState
+    var pendingJumpId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
+    var highlightedMessageId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(history.messages.lastOrNull()?.id, history.isLoading) {
         val last = history.messages.lastOrNull()
@@ -227,9 +242,48 @@ internal fun ChatScreen(
 
     fun jumpToMessage(id: Int) {
         val index = history.messages.indexOfFirst { it.id == id }
-        if (index < 0) return
+        if (index < 0) {
+            if (history.hasMore && !history.isLoadingOlder) {
+                pendingJumpId = id
+                onLoadOlder()
+            } else {
+                android.widget.Toast.makeText(context, "Original message is unavailable.", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        // Date separators share their message item. The typing footer sits outside the list.
         val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) + (if (history.error != null) 1 else 0)
-        coroutineScope.launch { listState.animateScrollToItem(prefix + index) }
+        coroutineScope.launch {
+            listState.animateScrollToItem(prefix + index)
+            highlightedMessageId = id
+            delay(1_400L)
+            if (highlightedMessageId == id) highlightedMessageId = null
+        }
+    }
+
+    LaunchedEffect(history.messages.map { it.id }, history.hasMore, history.isLoadingOlder, pendingJumpId) {
+        val target = pendingJumpId ?: return@LaunchedEffect
+        if (history.messages.any { it.id == target }) {
+            pendingJumpId = null
+            jumpToMessage(target)
+        } else if (history.hasMore && !history.isLoadingOlder && history.error == null) {
+            onLoadOlder()
+        } else if (!history.hasMore && !history.isLoadingOlder) {
+            pendingJumpId = null
+            android.widget.Toast.makeText(context, "Original message is unavailable.", android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(listState, history.hasMore, history.isLoadingOlder, history.isLoading, initialScrollComplete) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { first ->
+                if (shouldAutoLoadOlder(
+                        first, initialScrollComplete, history.hasMore,
+                        history.isLoadingOlder || history.isLoading, history.error,
+                    )
+                ) onLoadOlder()
+            }
     }
     if (showContactInfo && canShowContactInfo) {
         ContactDetailsDialog(selection.copy(isArchived = contactActionsArchived), contactAlias, session, history, connected, mediaAuthorized,
@@ -251,7 +305,7 @@ internal fun ChatScreen(
     val messageAreaColor = if (darkTheme) scheme.background else Color(0xFFEDF6F3)
 
     Scaffold(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .drawBehind {
                 // Android 7 uses light navigation buttons even in the light app theme.
@@ -267,101 +321,121 @@ internal fun ChatScreen(
             .consumeWindowInsets(contentPadding)
             .imePadding(),
         topBar = {
-            TopAppBar(
-                expandedHeight = 56.dp,
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = headerColor,
-                    titleContentColor = headerContentColor,
-                    navigationIconContentColor = headerContentColor,
-                    actionIconContentColor = headerContentColor,
-                ),
-                title = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .clickable(
-                                enabled = canShowContactInfo,
-                                onClickLabel = stringResource(R.string.chat_open_contact_info),
-                            ) { showContactInfo = true },
-                    ) {
-                        ParticipantAvatar(displayName, darkTheme)
-                        Column(modifier = Modifier.padding(start = 8.dp)) {
-                            Text(
-                                text = displayName,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            val presence = participantActivity.presence
-                            val onlineStatus = "Online"
-                            val subtitle = when {
-                                history.restricted || (selection.isLocked && !privacyAuthorized) -> null
-                                history.fromCache -> "Offline - saved history"
-                                !connected -> "Live connection unavailable"
-                                presence?.isOnline == true -> onlineStatus
-                                presence?.isOnline == false -> presence.lastSeenAt?.let { raw ->
-                                    parseLastSeenDate(raw)?.let { date ->
-                                        "Last seen " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(date)
-                                    }
-                                } ?: "Offline"
-                                else -> null // null means unavailable or hidden by backend privacy
-                            }
-                            (subtitle ?: selection.participantMobileNumber)?.let {
+            Column {
+                TopAppBar(
+                    expandedHeight = 56.dp,
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = headerColor,
+                        titleContentColor = headerContentColor,
+                        navigationIconContentColor = headerContentColor,
+                        actionIconContentColor = headerContentColor,
+                    ),
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable(
+                                    enabled = canShowContactInfo,
+                                    onClickLabel = stringResource(R.string.chat_open_contact_info),
+                                ) { showContactInfo = true },
+                        ) {
+                            ParticipantAvatar(displayName, darkTheme)
+                            Column(modifier = Modifier.padding(start = 8.dp)) {
                                 Text(
-                                    text = it,
+                                    text = displayName,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (subtitle == onlineStatus) onlineColor else scheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
-                            }
-                        }
-                    }
-                },
-                actions = {
-                    if (canShowContactInfo) Box {
-                        val optionsLabel = stringResource(R.string.chat_options)
-                        IconButton(
-                            onClick = { showChatMenu = true },
-                            modifier = Modifier.size(48.dp).semantics { contentDescription = optionsLabel },
-                        ) {
-                            Canvas(Modifier.size(24.dp)) {
-                                for (dot in -1..1) {
-                                    drawCircle(
-                                        color = headerContentColor,
-                                        radius = 1.6.dp.toPx(),
-                                        center = Offset(center.x, center.y + dot * 6.dp.toPx()),
+                                val presence = participantActivity.presence
+                                val onlineStatus = "Online"
+                                val subtitle = when {
+                                    history.restricted || (selection.isLocked && !privacyAuthorized) -> null
+                                    history.fromCache -> "Offline - saved history"
+                                    !connected -> "Live connection unavailable"
+                                    presence?.isOnline == true -> onlineStatus
+                                    presence?.isOnline == false -> presence.lastSeenAt?.let { raw ->
+                                        parseLastSeenDate(raw)?.let { date ->
+                                            "Last seen " + DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(date)
+                                        }
+                                    } ?: "Offline"
+                                    else -> null // null means unavailable or hidden by backend privacy
+                                }
+                                (subtitle ?: selection.participantMobileNumber)?.let {
+                                    Text(
+                                        text = it,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (subtitle == onlineStatus) onlineColor else scheme.onSurfaceVariant,
                                     )
                                 }
                             }
                         }
-                        DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
-                            DropdownMenuItem(text = { Text("Contact info") }, onClick = { showChatMenu = false; showContactInfo = true })
-                            DropdownMenuItem(text = { Text(if (blockControl.blocked == true) "Unblock user" else "Block user") },
-                                enabled = canChangeBlock, onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false })
+                    },
+                    actions = {
+                        if (canShowContactInfo) Box {
+                            val optionsLabel = stringResource(R.string.chat_options)
+                            IconButton(
+                                onClick = { showChatMenu = true },
+                                modifier = Modifier.size(48.dp).semantics { contentDescription = optionsLabel },
+                            ) {
+                                Canvas(Modifier.size(24.dp)) {
+                                    for (dot in -1..1) {
+                                        drawCircle(
+                                            color = headerContentColor,
+                                            radius = 1.6.dp.toPx(),
+                                            center = Offset(center.x, center.y + dot * 6.dp.toPx()),
+                                        )
+                                    }
+                                }
+                            }
+                            DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
+                                DropdownMenuItem(text = { Text("Contact info") }, onClick = { showChatMenu = false; showContactInfo = true })
+                                DropdownMenuItem(text = { Text(if (blockControl.blocked == true) "Unblock user" else "Block user") },
+                                    enabled = canChangeBlock, onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false })
+                            }
                         }
-                    }
-                },
-                navigationIcon = {
-                    val backLabel = stringResource(R.string.chat_back)
-                    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.size(48.dp).semantics { contentDescription = backLabel },
+                    },
+                    navigationIcon = {
+                        val backLabel = stringResource(R.string.chat_back)
+                        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.size(48.dp).semantics { contentDescription = backLabel },
+                        ) {
+                            Canvas(Modifier.size(24.dp)) {
+                                val unit = size.width / 24f
+                                val stroke = 1.8f * unit
+                                val tip = Offset((if (rtl) 18f else 6f) * unit, 12f * unit)
+                                drawLine(headerContentColor, Offset(6f * unit, tip.y), Offset(18f * unit, tip.y), stroke, StrokeCap.Round)
+                                drawLine(headerContentColor, tip, Offset(12f * unit, 6f * unit), stroke, StrokeCap.Round)
+                                drawLine(headerContentColor, tip, Offset(12f * unit, 18f * unit), stroke, StrokeCap.Round)
+                            }
+                        }
+                    },
+                )
+                participantActivity.error?.takeIf {
+                    connected && !history.fromCache && !history.restricted && (!selection.isLocked || privacyAuthorized)
+                }?.let { error ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Canvas(Modifier.size(24.dp)) {
-                            val unit = size.width / 24f
-                            val stroke = 1.8f * unit
-                            val tip = Offset((if (rtl) 18f else 6f) * unit, 12f * unit)
-                            drawLine(headerContentColor, Offset(6f * unit, tip.y), Offset(18f * unit, tip.y), stroke, StrokeCap.Round)
-                            drawLine(headerContentColor, tip, Offset(12f * unit, 6f * unit), stroke, StrokeCap.Round)
-                            drawLine(headerContentColor, tip, Offset(12f * unit, 18f * unit), stroke, StrokeCap.Round)
+                        Text(
+                            error,
+                            modifier = Modifier.weight(1f),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        TextButton(onClick = participantActivity.retry) {
+                            Text("Retry activity updates")
                         }
                     }
-                },
-            )
+                }
+            }
         },
         bottomBar = {
             if (!history.restricted && (!selection.isLocked || privacyAuthorized)) {
@@ -497,6 +571,7 @@ internal fun ChatScreen(
                             }
                             MessageBubble(
                                 message = message,
+                                highlighted = highlightedMessageId == message.id,
                                 receipt = receipts[message.id],
                                 outgoing = message.senderId.equals(currentUserId, ignoreCase = true),
                                 darkTheme = darkTheme,
@@ -504,11 +579,7 @@ internal fun ChatScreen(
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
                                 onReplyClick = message.replyToMessageId?.let { replyId ->
-                                    val targetIndex = history.messages.indexOfFirst { it.id == replyId }
-                                    ({
-                                        if (targetIndex >= 0) jumpToMessage(replyId)
-                                        else android.widget.Toast.makeText(context, "Original message is not on the loaded pages.", android.widget.Toast.LENGTH_SHORT).show()
-                                    })
+                                    ({ jumpToMessage(replyId) })
                                 },
                             )
                         }
@@ -636,6 +707,7 @@ private fun TypingIndicator(displayName: String, darkTheme: Boolean, modifier: M
 @Composable
 private fun MessageBubble(
     message: ChatMessage,
+    highlighted: Boolean,
     outgoing: Boolean,
     darkTheme: Boolean,
     maxWidth: Dp,
@@ -648,6 +720,9 @@ private fun MessageBubble(
 ) {
     val scheme = MaterialTheme.colorScheme
     val bubbleColor = when {
+        // Tint highlights while keeping the message, metadata, and receipt colors legible.
+        highlighted && darkTheme -> ChatsTeal.copy(alpha = 0.25f).compositeOver(scheme.background)
+        highlighted -> ChatsTeal.copy(alpha = 0.10f).compositeOver(if (outgoing) ChatsMint else Color.White)
         // This surface keeps the existing blue read receipt legible in dark mode.
         darkTheme && outgoing -> scheme.surfaceVariant
         darkTheme -> scheme.surface
@@ -719,7 +794,11 @@ private fun MessageBubble(
                 MediaMessageContent(message, session, connected, mediaAuthorized, inlineCardColor = insetColor)
                 if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = if (!message.isDeletedForEveryone && isEmojiOnlyMessage(message.text)) {
+                        MaterialTheme.typography.headlineLarge
+                    } else {
+                        MaterialTheme.typography.bodyLarge
+                    },
                 )
                 if (!message.editedAt.isNullOrBlank() && !message.isDeletedForEveryone) {
                     Text("Edited", style = MaterialTheme.typography.labelSmall, color = metadataColor)
