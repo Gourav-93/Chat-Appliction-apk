@@ -166,6 +166,7 @@ internal fun ChatScreen(
     onConversationAction: (ConversationActionRequest) -> Unit = {},
     onPrivacyAction: (() -> Unit)? = null,
     conversationActionBusy: Boolean = false,
+    contactActionsArchived: Boolean = selection.isArchived,
 ) {
     val canShowContactInfo = !history.restricted && (!selection.isLocked || privacyAuthorized) && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
     var showContactInfo by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
@@ -231,7 +232,7 @@ internal fun ChatScreen(
         coroutineScope.launch { listState.animateScrollToItem(prefix + index) }
     }
     if (showContactInfo && canShowContactInfo) {
-        ContactDetailsDialog(selection, contactAlias, session, history, connected, mediaAuthorized,
+        ContactDetailsDialog(selection.copy(isArchived = contactActionsArchived), contactAlias, session, history, connected, mediaAuthorized,
             onSaveContactAlias, onDismiss = { showContactInfo = false },
             onJump = { id -> showContactInfo = false; jumpToMessage(id) },
             onLoadOlder = onLoadOlder, onRetry = onRetry,

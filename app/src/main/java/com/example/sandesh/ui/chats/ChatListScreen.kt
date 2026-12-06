@@ -1,4 +1,4 @@
-// Displays the Chats dashboard, local search, and session-scoped conversation pagination.
+// Displays Chats and Archived with session-scoped lists, search, pagination, and archive actions.
 package com.example.sandesh.ui.chats
 
 import android.os.Build
@@ -51,6 +51,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +72,10 @@ import com.example.sandesh.data.privacy.PrivacyMemory
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.contactDisplayName
 import com.example.sandesh.model.matchesContactQuery
+import com.example.sandesh.ui.theme.ChatsCharcoal
+import com.example.sandesh.ui.theme.ChatsDarkAccent
+import com.example.sandesh.ui.theme.ChatsMint
+import com.example.sandesh.ui.theme.ChatsTeal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -93,28 +98,150 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlin.time.Duration.Companion.milliseconds
 
-private val ChatsTeal = Color(0xFF087F75)
-private val ChatsMint = Color(0xFFDDF2EC)
-private val ChatsCharcoal = Color(0xFF102027)
-private val ChatsDarkAccent = Color(0xFF82DECF)
-
 // The existing gateway uses this message for a response that lost session or revision ownership.
 private const val ChatsAccessChanged = "Chat access changed. Please refresh."
 private const val ChatsRateLimited = "Too many requests. Please try again later."
 private val ChatsLiveRefreshWindow = 350.milliseconds
 private const val ChatsDuplicatePageSkips = 2
 
-private enum class ChatsLoad { Refresh, Append }
+internal enum class ChatsLoad { Refresh, Append }
 
-private data class ChatsRefreshStamp(val dashboardKey: Int, val liveRevision: Long, val connected: Boolean)
+internal data class ChatsRefreshStamp(val dashboardKey: Int, val liveRevision: Long, val connected: Boolean)
 
-private data class ChatsPage(
+internal data class ChatsPage(
     val conversations: List<ConversationSummary>,
     val hasNext: Boolean,
     val fromCache: Boolean,
 )
 
-private data class ChatsLoadError(val message: String, val retry: ChatsLoad)
+internal data class ChatsLoadError(val message: String, val retry: ChatsLoad, val temporary: Boolean = false)
+
+internal class ChatsSnapshot {
+    val pages = mutableStateOf(emptyList<ChatsPage>())
+    val stale = mutableStateOf(false)
+    val appendPaused = mutableStateOf(false)
+    val failure = mutableStateOf<ChatsLoadError?>(null)
+    var appliedRefresh: ChatsRefreshStamp? = null
+    var invalidation by mutableIntStateOf(0)
+        private set
+
+    fun clear() {
+        pages.value = emptyList()
+        stale.value = false
+        appendPaused.value = false
+        failure.value = null
+        appliedRefresh = null
+    }
+
+    fun invalidate() {
+        invalidation++
+        clear()
+    }
+}
+
+internal class ChatsSearchState {
+    val open = mutableStateOf(false)
+    val query = mutableStateOf("")
+    val listState = LazyListState()
+}
+
+internal class ChatsPublicSectionState(
+    val loadedDepth: MutableIntState,
+    val listState: LazyListState,
+    val snapshot: ChatsSnapshot,
+    val search: ChatsSearchState?,
+) {
+    fun invalidate() {
+        snapshot.invalidate()
+        loadedDepth.intValue = 1
+    }
+}
+
+internal class ChatsArchiveAvailability {
+    private var sectionsHaveChats by mutableStateOf<Boolean?>(null)
+    private var firstPage by mutableStateOf<Pair<Long, Boolean>?>(null)
+
+    fun applySections(hasChats: Boolean) {
+        sectionsHaveChats = hasChats
+        if (!hasChats && (firstPage?.second == true)) firstPage = null
+    }
+
+    fun applyFirstPage(revision: Long, hasChats: Boolean) {
+        firstPage = revision to hasChats
+    }
+
+    // The settings flag can count chats excluded from the live Archived list.
+    // Keep a confirmed empty page through ordinary revisions and delayed settings responses.
+    fun hasChats(revision: Long): Boolean =
+        firstPage?.takeIf { (pageRevision, hasChats) -> !hasChats || (pageRevision == revision) }
+            ?.second ?: (sectionsHaveChats == true)
+}
+
+internal class ChatsDashboardState(
+    val publicSection: MutableState<ConversationSection>,
+    private val normal: ChatsPublicSectionState,
+    private val archived: ChatsPublicSectionState,
+    val archiveAvailability: ChatsArchiveAvailability,
+) {
+    fun stateFor(section: ConversationSection): ChatsPublicSectionState =
+        if (section == ConversationSection.Archived) archived else normal
+
+    fun invalidate() {
+        normal.invalidate()
+        archived.invalidate()
+    }
+}
+
+private fun PrivacyUiState?.isChangingChatLock(): Boolean = this?.busy == true &&
+    (prompt?.operation == PrivacyOperation.Lock || prompt?.operation == PrivacyOperation.Remove)
+
+@Composable
+internal fun rememberChatsDashboardState(
+    session: SessionRecord,
+    sensitiveRevision: Long,
+    privacy: PrivacyUiState,
+): ChatsDashboardState {
+    val publicSection = rememberSaveable(session.userId) { mutableStateOf(ConversationSection.Normal) }
+    val publicAccess = privacy.grant == null
+    val lockChanging = privacy.isChangingChatLock()
+    // A Normal search might contain a Secret Code when settings are unknown or a code is configured.
+    val retainNormalSearch = privacy.settings?.let { !it.hideLockedChats && !it.secretCodeConfigured } == true
+    // Keep both public lists across section navigation, and recreate them at privacy boundaries.
+    val normal = rememberChatsSectionState(
+        session, ConversationSection.Normal, sensitiveRevision, publicAccess, lockChanging, retainNormalSearch,
+    )
+    val archived = rememberChatsSectionState(
+        session, ConversationSection.Archived, sensitiveRevision, publicAccess, lockChanging, retainSearch = true,
+    )
+    val archiveAvailability = remember(session, sensitiveRevision) { ChatsArchiveAvailability() }
+    return remember(publicSection, normal, archived, archiveAvailability) {
+        ChatsDashboardState(publicSection, normal, archived, archiveAvailability)
+    }
+}
+
+@Composable
+private fun rememberChatsSectionState(
+    session: SessionRecord,
+    section: ConversationSection,
+    sensitiveRevision: Long,
+    publicAccess: Boolean,
+    lockChanging: Boolean,
+    retainSearch: Boolean,
+): ChatsPublicSectionState {
+    val snapshot = remember(session, section, sensitiveRevision, publicAccess, lockChanging) { ChatsSnapshot() }
+    // Save only public scroll and depth. Rows and search remain in memory under the current session.
+    val loadedDepth = key(session.userId, section, sensitiveRevision, publicAccess) {
+        rememberSaveable { mutableIntStateOf(1) }
+    }
+    val listState = key(session.userId, section, sensitiveRevision, publicAccess) { rememberLazyListState() }
+    val keepSearch = publicAccess && retainSearch
+    val search = remember(session, section, sensitiveRevision, keepSearch) {
+        if (keepSearch) ChatsSearchState() else null
+    }
+    return remember(loadedDepth, listState, snapshot, search) {
+        ChatsPublicSectionState(loadedDepth, listState, snapshot, search)
+    }
+}
 
 private fun ConversationAction.allowedFor(conversation: ConversationSummary): Boolean {
     // V1 chooses Archive or Unarchive by the archive flag even for an authorized locked row.
@@ -126,6 +253,9 @@ private fun ConversationAction.allowedFor(conversation: ConversationSummary): Bo
 internal fun ChatListScreen(
     contentPadding: PaddingValues,
     session: SessionRecord,
+    dashboardState: ChatsDashboardState,
+    isSessionCurrent: () -> Boolean,
+    chatMutationInProgress: Boolean,
     onLogout: () -> Unit,
     onBlockedUsers: () -> Unit,
     onUnauthorized: () -> Unit,
@@ -139,7 +269,6 @@ internal fun ChatListScreen(
     },
     performAction: suspend (SessionRecord, Int, ConversationAction) -> ConversationActionResult,
     highlightedConversationId: Int? = null,
-    sessionNotice: String? = null,
     signalRState: SessionSignalRConnectionState = SessionSignalRConnectionState.Disconnected,
     darkTheme: Boolean = true,
     onToggleTheme: () -> Unit = {},
@@ -151,9 +280,10 @@ internal fun ChatListScreen(
     onPrivacyInteraction: () -> Unit = {},
 ) {
 
-    var publicSection by rememberSaveable(session.userId) { mutableStateOf(ConversationSection.Normal) }
+    var publicSection by dashboardState.publicSection
     val connected = signalRState == SessionSignalRConnectionState.Connected
     val latestConnected by rememberUpdatedState(connected)
+    val latestSessionCheck by rememberUpdatedState(isSessionCurrent)
     val grant = privacy?.grant
     val lockedAccess = connected && grant?.valid() == true && PrivacyMemory.get(session)?.token == grant.token
     val section = if (lockedAccess) ConversationSection.Locked else publicSection
@@ -165,14 +295,15 @@ internal fun ChatListScreen(
     var actionNotice by remember(session) { mutableStateOf<String?>(null) }
     val actionScope = rememberCoroutineScope()
 
-    fun loadingBlocked(): Boolean = actionBusy || (privacy?.busy == true &&
-        (privacy.prompt?.operation == PrivacyOperation.Lock || privacy.prompt?.operation == PrivacyOperation.Remove))
+    val latestChatMutation by rememberUpdatedState(chatMutationInProgress)
+
+    fun loadingBlocked(): Boolean = actionBusy || latestChatMutation || privacy.isChangingChatLock()
 
     val pausedForMutation = loadingBlocked()
-    val interactionBusy = actionBusy || privacy?.busy == true
+    val interactionBusy = actionBusy || chatMutationInProgress || privacy?.busy == true
 
     fun ownsSection(): Boolean {
-        if (latestOwner !== owner) return false
+        if (latestOwner !== owner || !latestSessionCheck()) return false
         val currentGrant = privacy?.grant
         return if (section == ConversationSection.Locked) {
             latestConnected && currentGrant?.valid() == true && currentGrant.token == grant?.token &&
@@ -191,15 +322,23 @@ internal fun ChatListScreen(
         }
     }
 
-    var pages by remember(owner, pausedForMutation) { mutableStateOf(emptyList<ChatsPage>()) }
-    var staleSnapshot by remember(owner, pausedForMutation) { mutableStateOf(value = false) }
-    var appendPaused by remember(owner, pausedForMutation) { mutableStateOf(value = false) }
-    var failure by remember(owner, pausedForMutation) { mutableStateOf<ChatsLoadError?>(null) }
-    var searchOpen by remember(owner) { mutableStateOf(value = false) }
-    var query by remember(owner) { mutableStateOf("") }
+    val archivedSection = section == ConversationSection.Archived
+    val sectionState = dashboardState.stateFor(section)
+    val snapshot = if (grant == null) sectionState.snapshot
+    else remember(owner, pausedForMutation) { ChatsSnapshot() }
+    var pages by snapshot.pages
+    var staleSnapshot by snapshot.stale
+    var appendPaused by snapshot.appendPaused
+    var failure by snapshot.failure
+    val search = (if (grant == null) sectionState.search else null) ?: remember(owner) { ChatsSearchState() }
+    var searchOpen by search.open
+    var query by search.query
+    val latestSearch by rememberUpdatedState(search)
+    var focusSearchOnOpen by remember(owner, search) { mutableStateOf(false) }
     var queryRevision by remember(owner) { mutableIntStateOf(0) }
     var pendingAction by remember(owner) { mutableStateOf<ConversationActionRequest?>(null) }
     var actionMenuId by remember(owner) { mutableStateOf<Int?>(null) }
+    var selectedArchivedId by remember(owner) { mutableStateOf<Int?>(null) }
     var rowPrivacyPrompt by remember(owner) { mutableStateOf<PrivacyPrompt?>(null) }
     DisposableEffect(owner) {
         onDispose {
@@ -209,14 +348,10 @@ internal fun ChatListScreen(
         }
     }
 
-    // Public scroll/depth can be restored. Locked scroll, rows, and search are memory-only.
-    val loadedDepth = if (section == ConversationSection.Locked) {
-        remember(owner) { mutableIntStateOf(1) }
-    } else key(section, sensitiveRevision) { rememberSaveable(session.userId) { mutableIntStateOf(1) } }
-    val listState = if (section == ConversationSection.Locked) {
-        remember(owner) { LazyListState() }
-    } else key(section, sensitiveRevision) { rememberLazyListState() }
-    val searchState = remember(owner) { LazyListState() }
+    // Protected scroll and depth belong only to this visible grant-owned list.
+    val loadedDepth = if (grant == null) sectionState.loadedDepth else remember(owner) { mutableIntStateOf(1) }
+    val listState = if (grant == null) sectionState.listState else remember(owner) { LazyListState() }
+    val searchState = search.listState
     val statusState = remember(owner) { LazyListState() }
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -225,7 +360,8 @@ internal fun ChatListScreen(
     val requestLock = remember { Mutex() }
 
     val workerMutationRevision = mutationRevision
-    val actions = remember(owner, pausedForMutation, workerMutationRevision) {
+    val snapshotInvalidation = snapshot.invalidation
+    val actions = remember(owner, snapshot, snapshotInvalidation, pausedForMutation, workerMutationRevision) {
         Channel<ChatsLoad>(Channel.CONFLATED)
     }
     val refreshes = remember(actions) { Channel<Unit>(Channel.CONFLATED) }
@@ -233,11 +369,30 @@ internal fun ChatListScreen(
     val latestStamp = rememberUpdatedState(stamp)
     val initialStamp = remember(actions) { stamp }
     val mixedSourceMessage by rememberUpdatedState(stringResource(R.string.chats_mixed_page_source))
-    var activeLoad by remember(actions) { mutableStateOf<ChatsLoad?>(ChatsLoad.Refresh) }
+
+    fun hasAppliedRefresh(stamp: ChatsRefreshStamp): Boolean {
+        val applied = snapshot.appliedRefresh ?: return false
+        if (pages.isEmpty() || staleSnapshot) return false
+        if (applied == stamp) return !stamp.connected || pages.none { it.fromCache }
+        // SignalR publishes its connection revision before Connected. A live snapshot that
+        // already covers that revision does not need another fetch for the state change alone.
+        return !applied.connected && stamp.connected &&
+            applied.dashboardKey == stamp.dashboardKey && applied.liveRevision == stamp.liveRevision &&
+            failure == null && !appendPaused && pages.none { it.fromCache }
+    }
+
+    var activeLoad by remember(actions) {
+        mutableStateOf<ChatsLoad?>(ChatsLoad.Refresh.takeUnless { hasAppliedRefresh(stamp) })
+    }
     var loadQueued by remember(actions) { mutableStateOf(value = false) }
 
+    fun clearSnapshot() {
+        snapshot.clear()
+        loadedDepth.intValue = 1
+    }
+
     fun requestLoad(action: ChatsLoad) {
-        if (!ownsSection() || actionBusy || privacy?.busy == true) return
+        if (!ownsSection() || loadingBlocked() || privacy?.busy == true) return
         if (loadQueued || (activeLoad == ChatsLoad.Append) || (activeLoad != null && action == ChatsLoad.Refresh)) return
         loadQueued = true
         if (actions.trySend(action).isFailure) loadQueued = false
@@ -266,15 +421,10 @@ internal fun ChatListScreen(
     }
 
     LaunchedEffect(actions) {
-        fun clearSnapshot() {
-            pages = emptyList()
-            loadedDepth.intValue = 1
-            staleSnapshot = false
-            appendPaused = false
-        }
-
         fun canLoad(): Boolean {
-            if (latestOwner !== owner || mutationRevision != workerMutationRevision || loadingBlocked()) return false
+            if (latestOwner !== owner || snapshot.invalidation != snapshotInvalidation ||
+                mutationRevision != workerMutationRevision || loadingBlocked()
+            ) return false
             if (ownsSection()) return true
 
             // Invalid access can be noticed by a request before the deadline/disconnect effect runs.
@@ -286,16 +436,18 @@ internal fun ChatListScreen(
             return false
         }
 
-        suspend fun load(action: ChatsLoad): Boolean {
+        suspend fun load(action: ChatsLoad, requestStamp: ChatsRefreshStamp): Boolean {
             val refreshing = action == ChatsLoad.Refresh
             val firstPage = if (refreshing) 1 else pages.size + 1
             val lastPage = if (refreshing) maxOf(loadedDepth.intValue, pages.size)
             else firstPage + ChatsDuplicatePageSkips
             val updated = if (refreshing) mutableListOf() else pages.toMutableList()
+            // Keep a restored deep scroll state detached until its full snapshot is available.
+            val canPublishCachedPrefix = refreshing && pages.isEmpty() && section == ConversationSection.Normal &&
+                listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
             val seen = updated.asSequence().flatMap { (rows) -> rows.asSequence() }
                 .mapTo(mutableSetOf()) { (id) -> id }
-            failure = null
-            if (!refreshing) appendPaused = false
+            var pauseAppend = false
 
             // Mutations and protection changes fence even a request already waiting on the lock.
             for (page in firstPage..lastPage) {
@@ -336,10 +488,11 @@ internal fun ChatListScreen(
                                 if (pages.isEmpty() || !recoverable) {
                                     pages = updated.toList()
                                     staleSnapshot = false
+                                    snapshot.appliedRefresh = null
                                 }
                             }
                             if (response.allowCached && pages.isNotEmpty()) staleSnapshot = true
-                            failure = ChatsLoadError(response.message, action)
+                            failure = ChatsLoadError(response.message, action, temporary = response.allowCached)
                         }
                         return true
                     }
@@ -364,19 +517,34 @@ internal fun ChatListScreen(
                         val rows = response.conversations.filter {
                             section.accepts(it.isLocked, it.isArchived) && seen.add(it.conversationId)
                         }
+                        if (archivedSection && page == 1 && !response.fromCache &&
+                            requestStamp.liveRevision == latestStamp.value.liveRevision
+                        ) {
+                            // A live first page can confirm or disprove the settings flag.
+                            dashboardState.archiveAvailability.applyFirstPage(requestStamp.liveRevision, rows.isNotEmpty())
+                        }
                         val hasNext = response.conversations.size == ConversationClient.PAGE_SIZE
                         updated.add(ChatsPage(rows, hasNext, response.fromCache))
                         if (!hasNext || (!refreshing && rows.isNotEmpty())) break
 
+                        if (canPublishCachedPrefix && response.fromCache && page < lastPage && !latestSearch.open.value) {
+                            // Every visible page has passed its own fallback check. Leave the
+                            // saved depth and applied stamp alone until the whole refresh commits.
+                            pages = updated.toList()
+                        }
+
                         if (!refreshing && (page == lastPage)) {
                             // A full duplicate page can precede unseen chats after an order change.
                             // Bound automatic probing and let Retry continue from the next offset.
-                            appendPaused = true
+                            pauseAppend = true
                         }
                     }
                 }
             }
 
+            currentCoroutineContext().ensureActive()
+            if (!canLoad()) return false
+            failure = null
             staleSnapshot = false
             if (refreshing) {
                 // A live refresh alone doesn't rearm a stalled append unless it made progress
@@ -384,16 +552,23 @@ internal fun ChatListScreen(
                 if (updated.lastOrNull()?.hasNext != true || seen.size > pages.sumOf { (rows) -> rows.size }) {
                     appendPaused = false
                 }
-            }
+            } else appendPaused = pauseAppend
             pages = updated.toList()
             loadedDepth.intValue = pages.size.coerceAtLeast(1)
+            // Record the revision only after the complete snapshot has passed the ownership checks.
+            if (refreshing) snapshot.appliedRefresh = requestStamp
             return true
         }
 
         try {
             if (pausedForMutation || !canLoad()) return@LaunchedEffect
-            var handledStamp = latestStamp.value
-            if (!load(ChatsLoad.Refresh)) return@LaunchedEffect
+            val entryStamp = latestStamp.value
+            var lastRefreshAttempt: ChatsRefreshStamp? = null
+            if (!hasAppliedRefresh(entryStamp)) {
+                activeLoad = ChatsLoad.Refresh
+                lastRefreshAttempt = entryStamp
+                if (!load(ChatsLoad.Refresh, entryStamp)) return@LaunchedEffect
+            }
             activeLoad = null
 
             while (true) {
@@ -404,18 +579,19 @@ internal fun ChatListScreen(
                 }
                 if (requested != null) loadQueued = false
                 val currentStamp = latestStamp.value
-                if ((requested == null) && (currentStamp == handledStamp)) continue
+                // Avoid retrying the same failed revision within this mount unless the user requests it.
+                if (requested == null && (hasAppliedRefresh(currentStamp) || currentStamp == lastRefreshAttempt)) continue
 
                 val action = requested ?: ChatsLoad.Refresh
                 if (!canLoad()) return@LaunchedEffect
                 if ((action == ChatsLoad.Append) &&
                     (pages.lastOrNull()?.hasNext != true || failure?.retry == ChatsLoad.Refresh ||
-                        (searchOpen && query.isBlank()))
+                        (latestSearch.open.value && latestSearch.query.value.isBlank()))
                 ) continue
 
                 activeLoad = action
-                if (action == ChatsLoad.Refresh) handledStamp = currentStamp
-                if (!load(action)) return@LaunchedEffect
+                if (action == ChatsLoad.Refresh) lastRefreshAttempt = currentStamp
+                if (!load(action, currentStamp)) return@LaunchedEffect
                 activeLoad = null
             }
         } finally {
@@ -432,7 +608,9 @@ internal fun ChatListScreen(
             // A short filtered list should wait for Search more rather than scan pages on its own.
             val approachedEnd = !searchOpen || (query.isNotBlank() &&
                 browsingState.isScrollInProgress && browsingState.canScrollBackward)
-            if (!appendPaused && !loadQueued && activeLoad != ChatsLoad.Append && failure == null &&
+            val loadingCachedPrefix = activeLoad == ChatsLoad.Refresh && snapshot.appliedRefresh == null &&
+                pages.firstOrNull()?.fromCache == true
+            if (!appendPaused && !loadQueued && activeLoad != ChatsLoad.Append && !loadingCachedPrefix && failure == null &&
                 pages.lastOrNull()?.hasNext == true && approachedEnd &&
                 lastVisible >= 0 && lastVisible >= visible.totalItemsCount - 5
             ) pages.size else null
@@ -448,6 +626,7 @@ internal fun ChatListScreen(
         onPrivacyInteraction()
         query = next
         queryRevision++
+        if (searchOpen) searchState.requestScrollToItem(0)
     }
 
     fun closeSearch() {
@@ -463,16 +642,20 @@ internal fun ChatListScreen(
         actionNotice = null
     }
 
-    BackHandler(enabled = searchOpen || section != ConversationSection.Normal || interactionBusy) {
-        if (!interactionBusy) {
-            if (searchOpen) closeSearch()
-            else returnToChats()
-        }
-    }
-    LaunchedEffect(searchOpen, query) {
-        if (searchOpen) searchState.scrollToItem(0)
+    fun clearArchiveSelection() {
+        selectedArchivedId = null
+        actionMenuId = null
     }
 
+    BackHandler(enabled = searchOpen || section != ConversationSection.Normal || interactionBusy) {
+        if (!interactionBusy) {
+            when {
+                selectedArchivedId != null -> clearArchiveSelection()
+                searchOpen -> closeSearch()
+                else -> returnToChats()
+            }
+        }
+    }
     // Keep Secret Code candidates scoped to an exact search edit, even when text is retyped.
     val edit = queryRevision
     val hiddenSearch = section == ConversationSection.Normal && connected && searchOpen &&
@@ -573,10 +756,12 @@ internal fun ChatListScreen(
 
     val conversations = remember(pages) { pages.flatMap { it.conversations } }
     val fromCache = staleSnapshot || pages.any { it.fromCache }
-    LaunchedEffect(fromCache, interactionBusy) {
+    LaunchedEffect(owner, fromCache, interactionBusy, conversations, selectedArchivedId) {
         if (fromCache || interactionBusy) {
-            actionMenuId = null
+            clearArchiveSelection()
             pendingAction = null
+        } else if (selectedArchivedId != null && conversations.none { it.conversationId == selectedArchivedId }) {
+            clearArchiveSelection()
         }
     }
 
@@ -586,6 +771,53 @@ internal fun ChatListScreen(
         ) return null
         return pages.asSequence().flatMap { it.conversations.asSequence() }
             .firstOrNull { it.conversationId == id && section.accepts(it.isLocked, it.isArchived) }
+    }
+
+    @Composable
+    fun ChatActionsMenu(conversation: ConversationSummary, contactName: String) {
+        DropdownMenu(
+            expanded = actionMenuId == conversation.conversationId && !interactionBusy && !fromCache,
+            containerColor = if (archivedSection) MaterialTheme.colorScheme.surface else MenuDefaults.containerColor,
+            onDismissRequest = { actionMenuId = null },
+        ) {
+            val settings = privacy?.settings
+            if (settings != null && privacy != null) {
+                DropdownMenuItem(
+                    text = { Text(if (conversation.isLocked) "Remove chat lock" else "Lock chat") },
+                    onClick = {
+                        actionMenuId = null
+                        val current = actionableConversation(conversation.conversationId)
+                        if (current != null) {
+                            onPrivacyInteraction()
+                            val pinConfigured = privacy.settings?.pinConfigured
+                            if (pinConfigured == true) {
+                                privacy.ask(if (current.isLocked) PrivacyOperation.Remove
+                                    else PrivacyOperation.Lock, current.conversationId)
+                                rowPrivacyPrompt = privacy.prompt
+                            } else if (pinConfigured == false) privacy.ask(PrivacyOperation.Setup)
+                        }
+                    },
+                )
+            }
+            ConversationAction.entries.filter {
+                it.allowedFor(conversation) && (!archivedSection || it != ConversationAction.Unarchive)
+            }.forEach { action ->
+                DropdownMenuItem(
+                    text = {
+                        Text(action.label, color = if (action == ConversationAction.DeleteForMe)
+                            MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                    },
+                    onClick = {
+                        actionMenuId = null
+                        val current = actionableConversation(conversation.conversationId)
+                        if (current != null && action.allowedFor(current)) {
+                            onPrivacyInteraction()
+                            pendingAction = ConversationActionRequest(current, action, contactName)
+                        }
+                    },
+                )
+            }
+        }
     }
 
     pendingAction?.let { request ->
@@ -601,8 +833,8 @@ internal fun ChatListScreen(
                     mutationRevision++
                     actionBusy = true
                     actionNotice = null
-                    pages = emptyList()
-                    loadedDepth.intValue = 1
+                    clearArchiveSelection()
+                    clearSnapshot()
                     actionScope.launch {
                         try {
                             val result = requestLock.withLock {
@@ -641,12 +873,17 @@ internal fun ChatListScreen(
         ChatsLoadError(stringResource(R.string.chats_paging_no_progress), ChatsLoad.Append)
     } else null
     val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
-    val connectionStatus = when (signalRState) {
-        SessionSignalRConnectionState.Connecting -> R.string.chat_connection_connecting
-        SessionSignalRConnectionState.Reconnecting -> R.string.chat_connection_reconnecting
-        SessionSignalRConnectionState.Disconnected ->
-            R.string.chat_connection_disconnected.takeIf { sessionNotice == null }
-        SessionSignalRConnectionState.Connected -> null
+    val connectionStatus = when {
+        section != ConversationSection.Normal || !ownsSection() || visibleFailure != null -> null
+        fromCache && connected -> R.string.chats_connection_syncing
+        fromCache -> R.string.chats_connection_offline
+        pages.isNotEmpty() && (signalRState == SessionSignalRConnectionState.Reconnecting ||
+            signalRState == SessionSignalRConnectionState.Disconnected) -> R.string.chats_connection_reconnecting
+        else -> null
+    }
+    val selectedArchive = selectedArchivedId?.let(::actionableConversation)
+    val selectedArchiveName = selectedArchive?.let {
+        contactDisplayName(it.otherUserName, it.otherUserMobileNumber, contactAlias(it.otherUserId))
     }
 
     Surface(
@@ -667,8 +904,50 @@ internal fun ChatListScreen(
                 Modifier.padding(contentPadding).consumeWindowInsets(contentPadding).imePadding()
                     .widthIn(max = 640.dp).fillMaxSize(),
             ) {
-                if (searchOpen) {
-                    ChatsSearchHeader(query, ::updateQuery, ::closeSearch, darkTheme, enabled = !interactionBusy)
+                if (selectedArchive != null && selectedArchiveName != null) {
+                    ArchivedChatsHeader(
+                        title = stringResource(R.string.chats_archive_selection_count, 1),
+                        accent = accent,
+                        backLabel = stringResource(R.string.chats_archive_clear_selection),
+                        onBack = ::clearArchiveSelection,
+                    ) {
+                        ChatsIconButton(ChatsGlyph.Unarchive, stringResource(R.string.chats_archive_unarchive),
+                            enabled = !interactionBusy) {
+                            actionableConversation(selectedArchive.conversationId)?.let { current ->
+                                if (current.isArchived) {
+                                    onPrivacyInteraction()
+                                    actionMenuId = null
+                                    pendingAction = ConversationActionRequest(
+                                        current, ConversationAction.Unarchive, selectedArchiveName,
+                                    )
+                                }
+                            }
+                        }
+                        Box {
+                            ChatsIconButton(ChatsGlyph.More, stringResource(R.string.chats_archive_more_actions),
+                                enabled = !interactionBusy) { actionMenuId = selectedArchive.conversationId }
+                            ChatActionsMenu(selectedArchive, selectedArchiveName)
+                        }
+                    }
+                } else if (searchOpen) {
+                    ChatsSearchHeader(query, ::updateQuery, ::closeSearch, darkTheme, enabled = !interactionBusy,
+                        focusOnOpen = focusSearchOnOpen)
+                } else if (archivedSection) {
+                    ArchivedChatsHeader(
+                        title = stringResource(R.string.chats_archived),
+                        accent = accent,
+                        backLabel = stringResource(R.string.chat_back),
+                        onBack = { if (!interactionBusy) returnToChats() },
+                        backEnabled = !interactionBusy,
+                    ) {
+                        ChatsIconButton(ChatsGlyph.Search, stringResource(R.string.chats_search_action),
+                            enabled = !interactionBusy) {
+                            if (ownsSection()) {
+                                focusSearchOnOpen = true
+                                searchOpen = true
+                            }
+                        }
+                    }
                 } else {
                     ChatsHeader(
                         session, darkTheme, accent, onToggleTheme, onLogout, onBlockedUsers,
@@ -682,13 +961,13 @@ internal fun ChatListScreen(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp),
                 ) {
-                    if (!searchOpen) {
+                    if (!searchOpen && !archivedSection) {
                         item("heading") {
                             Column(Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 8.dp)) {
                                 Text(
                                     when (section) {
                                         ConversationSection.Normal -> stringResource(R.string.chats_title)
-                                        ConversationSection.Archived -> "Archived Chats"
+                                        ConversationSection.Archived -> stringResource(R.string.chats_archived)
                                         ConversationSection.Locked -> "Locked Chats"
                                     },
                                     modifier = Modifier.semantics { heading() },
@@ -704,25 +983,30 @@ internal fun ChatListScreen(
                             ChatsSearchBar(darkTheme, enabled = !interactionBusy) {
                                 if (ownsSection() && !interactionBusy) {
                                     onPrivacyInteraction()
+                                    focusSearchOnOpen = true
                                     searchOpen = true
                                 }
                             }
                         }
                         val settings = privacy?.settings
-                        if (section != ConversationSection.Normal || settings?.hasArchivedChats != false ||
+                        if (section == ConversationSection.Normal && ownsSection() &&
+                            dashboardState.archiveAvailability.hasChats(liveRevision)
+                        ) {
+                            item("archive_entry") {
+                                ArchivedChatsEntry(accent, enabled = !interactionBusy) {
+                                    if (ownsSection()) {
+                                        actionNotice = null
+                                        publicSection = ConversationSection.Archived
+                                    }
+                                }
+                            }
+                        }
+                        if (section != ConversationSection.Normal ||
                             (settings?.hasLockedChats == true && !settings.hideLockedChats)
                         ) {
                             item("sections") {
                                 Column(Modifier.padding(horizontal = 16.dp)) {
                                     if (section == ConversationSection.Normal) {
-                                        if (settings?.hasArchivedChats != false) {
-                                            TextButton(enabled = !interactionBusy, onClick = {
-                                                if (ownsSection()) {
-                                                    actionNotice = null
-                                                    publicSection = ConversationSection.Archived
-                                                }
-                                            }) { Text("Archived") }
-                                        }
                                         if (settings?.hasLockedChats == true && !settings.hideLockedChats) {
                                             TextButton(enabled = !interactionBusy, onClick = {
                                                 if (ownsSection()) privacy?.ask(PrivacyOperation.Unlock)
@@ -747,7 +1031,7 @@ internal fun ChatListScreen(
 
                     privacy?.notice?.let { item("privacy_notice") { ChatsNotice(it) } }
                     actionNotice?.let { item("action_notice") { ChatsNotice(it) } }
-                    if (actionBusy) {
+                    if (actionBusy || chatMutationInProgress) {
                         item("action_busy") { ChatsLoading("Updating chat…") }
                     }
                     if (candidate != null && candidate.valid() && canVerifySecret()) {
@@ -759,14 +1043,7 @@ internal fun ChatListScreen(
                         }
                     }
 
-                    sessionNotice?.let { item("session") { ChatsNotice(it) } }
                     connectionStatus?.let { item("connection") { ChatsNotice(stringResource(it)) } }
-                    if (fromCache) {
-                        item("offline") {
-                            ChatsNotice(if (section == ConversationSection.Normal) stringResource(R.string.chats_offline)
-                                else "Offline · Showing previously loaded chats.")
-                        }
-                    }
                     if (searching) {
                         item("search_scope") { ChatsNotice(stringResource(R.string.chats_search_scope)) }
                     }
@@ -783,7 +1060,7 @@ internal fun ChatListScreen(
                         item("empty") {
                             ChatsNotice(when {
                                 searching -> stringResource(R.string.chats_no_matches)
-                                section == ConversationSection.Archived -> "No archived chats."
+                                archivedSection -> stringResource(R.string.chats_archived_empty)
                                 section == ConversationSection.Locked -> "No locked chats."
                                 else -> stringResource(R.string.chats_empty)
                             })
@@ -803,14 +1080,32 @@ internal fun ChatListScreen(
                                 darkTheme = darkTheme,
                                 dayWindow = dayWindow,
                                 enabled = !interactionBusy,
+                                selected = selectedArchivedId == conversation.conversationId,
+                                selectionMode = archivedSection && selectedArchive != null,
                                 onLongClick = if (actionsEnabled) ({
                                     if (actionableConversation(conversation.conversationId) != null) {
                                         onPrivacyInteraction()
-                                        actionMenuId = conversation.conversationId
+                                        if (archivedSection) {
+                                            focusSearchOnOpen = false
+                                            focusManager.clearFocus()
+                                            keyboard?.hide()
+                                            actionMenuId = null
+                                            selectedArchivedId = conversation.conversationId
+                                        } else {
+                                            actionMenuId = conversation.conversationId
+                                        }
                                     }
                                 }) else null,
                             ) {
-                                if (ownsSection() && !actionBusy && privacy?.busy != true) {
+                                if (archivedSection && selectedArchive != null) {
+                                    if (actionsEnabled && actionableConversation(conversation.conversationId) != null) {
+                                        if (selectedArchivedId == conversation.conversationId) clearArchiveSelection()
+                                        else {
+                                            actionMenuId = null
+                                            selectedArchivedId = conversation.conversationId
+                                        }
+                                    }
+                                } else if (ownsSection() && !actionBusy && privacy?.busy != true) {
                                     pages.asSequence().flatMap { it.conversations.asSequence() }
                                         .firstOrNull {
                                             it.conversationId == conversation.conversationId &&
@@ -823,55 +1118,22 @@ internal fun ChatListScreen(
                             }
 
                             // The row is the menu anchor. Its trailing area remains available for time and unread count.
-                            DropdownMenu(
-                                expanded = actionMenuId == conversation.conversationId && actionsEnabled,
-                                onDismissRequest = { actionMenuId = null },
-                            ) {
-                                val settings = privacy?.settings
-                                if (settings != null && privacy != null) {
-                                    DropdownMenuItem(
-                                        text = { Text(if (conversation.isLocked) "Remove chat lock" else "Lock chat") },
-                                        onClick = {
-                                            actionMenuId = null
-                                            val current = actionableConversation(conversation.conversationId)
-                                            if (current != null) {
-                                                onPrivacyInteraction()
-                                                val pinConfigured = privacy.settings?.pinConfigured
-                                                if (pinConfigured == true) {
-                                                    privacy.ask(if (current.isLocked) PrivacyOperation.Remove
-                                                        else PrivacyOperation.Lock, current.conversationId)
-                                                    rowPrivacyPrompt = privacy.prompt
-                                                } else if (pinConfigured == false) privacy.ask(PrivacyOperation.Setup)
-                                            }
-                                        },
-                                    )
-                                }
-                                ConversationAction.entries.filter { it.allowedFor(conversation) }.forEach { action ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(action.label, color = if (action == ConversationAction.DeleteForMe)
-                                                MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
-                                        },
-                                        onClick = {
-                                            actionMenuId = null
-                                            val current = actionableConversation(conversation.conversationId)
-                                            if (current != null && action.allowedFor(current)) {
-                                                onPrivacyInteraction()
-                                                pendingAction = ConversationActionRequest(current, action, contactName)
-                                            }
-                                        },
-                                    )
-                                }
-                            }
+                            if (!archivedSection) ChatActionsMenu(conversation, contactName)
                         }
                     }
 
-                    val error = visibleFailure?.takeUnless { searchOpen && !searching && it.retry == ChatsLoad.Append }
+                    val error = visibleFailure?.takeIf {
+                        activeLoad == null && (!searchOpen || searching || it.retry != ChatsLoad.Append)
+                    }
                     if (error != null) {
                         item("retry") {
                             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                                 Text(
-                                    error.message,
+                                    when {
+                                        !error.temporary -> error.message
+                                        archivedSection -> stringResource(R.string.chats_archived_unavailable)
+                                        else -> stringResource(R.string.chats_connection_retry)
+                                    },
                                     color = MaterialTheme.colorScheme.error,
                                     style = MaterialTheme.typography.bodyMedium,
                                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -918,6 +1180,46 @@ internal fun ChatListScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ArchivedChatsHeader(
+    title: String,
+    accent: Color,
+    backLabel: String,
+    onBack: () -> Unit,
+    backEnabled: Boolean = true,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ChatsIconButton(ChatsGlyph.Back, backLabel, backEnabled, onBack)
+        Text(
+            title,
+            modifier = Modifier.weight(1f).padding(horizontal = 8.dp).semantics { heading() },
+            color = accent,
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Medium,
+        )
+        actions()
+    }
+}
+
+@Composable
+private fun ArchivedChatsEntry(accent: Color, enabled: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 24.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        CompositionLocalProvider(LocalContentColor provides accent) { ChatsIcon(ChatsGlyph.Archive) }
+        Text(stringResource(R.string.chats_archived), style = MaterialTheme.typography.titleMedium)
     }
 }
 
@@ -995,6 +1297,7 @@ private fun ChatsSearchHeader(
     onClose: () -> Unit,
     darkTheme: Boolean,
     enabled: Boolean,
+    focusOnOpen: Boolean,
 ) {
     val scheme = MaterialTheme.colorScheme
     val container = if (darkTheme) scheme.surfaceContainerHighest else ChatsMint
@@ -1002,9 +1305,11 @@ private fun ChatsSearchHeader(
     val requester = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
-    LaunchedEffect(Unit) {
-        requester.requestFocus()
-        keyboard?.show()
+    LaunchedEffect(focusOnOpen) {
+        if (focusOnOpen) {
+            requester.requestFocus()
+            keyboard?.show()
+        }
     }
 
     Row(
@@ -1084,6 +1389,8 @@ private fun ConversationRow(
     dayWindow: ChatsDayWindow,
     enabled: Boolean,
     onLongClick: (() -> Unit)?,
+    selected: Boolean = false,
+    selectionMode: Boolean = false,
     onClick: () -> Unit,
 ) {
     val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
@@ -1092,11 +1399,18 @@ private fun ConversationRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (highlighted) avatarColor.copy(alpha = 0.55f) else Color.Transparent)
+            .background(when {
+                selected -> avatarColor
+                highlighted -> avatarColor.copy(alpha = 0.55f)
+                else -> Color.Transparent
+            })
+            .then(if (selectionMode) Modifier.semantics { this.selected = selected } else Modifier)
             .combinedClickable(
                 enabled = enabled,
                 role = Role.Button,
-                onClickLabel = stringResource(R.string.chats_open_conversation, name),
+                onClickLabel = stringResource(
+                    if (selectionMode) R.string.chats_archive_select_chat else R.string.chats_open_conversation, name,
+                ),
                 onLongClickLabel = "Chat actions",
                 onLongClick = onLongClick,
                 onClick = onClick,
@@ -1237,7 +1551,7 @@ private fun chatsTimestamp(raw: String?, window: ChatsDayWindow): String? {
     }
 }
 
-private enum class ChatsGlyph { Search, Back, Close, Compose }
+private enum class ChatsGlyph { Search, Back, Close, Compose, Archive, Unarchive, More }
 
 @Composable
 private fun ChatsIconButton(glyph: ChatsGlyph, label: String, enabled: Boolean, onClick: () -> Unit) {
@@ -1274,6 +1588,24 @@ private fun ChatsIcon(glyph: ChatsGlyph) {
             ChatsGlyph.Close -> {
                 line(7f, 7f, 17f, 17f)
                 line(17f, 7f, 7f, 17f)
+            }
+            ChatsGlyph.Archive, ChatsGlyph.Unarchive -> {
+                line(5f, 4f, 19f, 4f)
+                line(19f, 4f, 21f, 8f)
+                line(21f, 8f, 3f, 8f)
+                line(3f, 8f, 5f, 4f)
+                line(5f, 8f, 5f, 20f)
+                line(5f, 20f, 19f, 20f)
+                line(19f, 20f, 19f, 8f)
+                val tip = if (glyph == ChatsGlyph.Archive) 17f else 11f
+                line(12f, 11f, 12f, 17f)
+                line(9f, 14f, 12f, tip)
+                line(15f, 14f, 12f, tip)
+            }
+            ChatsGlyph.More -> {
+                for (index in 1..3) {
+                    drawCircle(color, 1.25f * unit, Offset(12f * unit, index * 6f * unit))
+                }
             }
             ChatsGlyph.Compose -> {
                 drawRoundRect(

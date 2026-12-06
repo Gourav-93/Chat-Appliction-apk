@@ -67,6 +67,7 @@ import com.example.sandesh.ui.chats.ConversationActionRequest
 import com.example.sandesh.ui.chats.ConversationActionDialog
 import com.example.sandesh.ui.chats.PrivacyOperation
 import com.example.sandesh.ui.chats.successMessage
+import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.conversations.ConversationActionResult
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -86,6 +87,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.sandesh.data.messages.MessageHistoryResult
 import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.data.auth.SecureSessionStore
 import com.example.sandesh.model.ConversationSummary
@@ -97,9 +99,8 @@ import com.example.sandesh.ui.auth.SendOtpClient
 import com.example.sandesh.ui.auth.SendOtpViewModel
 import com.example.sandesh.ui.auth.SendOtpViewModel.AuthenticationState
 import com.example.sandesh.ui.auth.SendOtpViewModel.Recovery
-import com.example.sandesh.ui.auth.SendOtpViewModel.Validation
-import com.example.sandesh.ui.auth.VerificationHeading
 import com.example.sandesh.ui.chats.ChatListScreen
+import com.example.sandesh.ui.chats.rememberChatsDashboardState
 import com.example.sandesh.ui.chats.BlockedUsersScreen
 import com.example.sandesh.ui.chats.rememberChatBlockControl
 import com.example.sandesh.ui.chats.ChatScreen
@@ -302,6 +303,10 @@ private fun AuthenticationContent(
             val activity by sendOtp.chatActivity.collectAsState()
             val dashboardStateHolder = rememberSaveableStateHolder()
             val privacy = remember(state.session) { PrivacyUiState() }
+            val dashboardSensitiveRevision = contentRevision.sensitiveVersion
+            val dashboardState = rememberChatsDashboardState(state.session, dashboardSensitiveRevision, privacy)
+            val latestDashboardState by rememberUpdatedState(dashboardState)
+            var chatActionBusy by remember(state.session) { mutableStateOf(false) }
             val latestInteraction by rememberUpdatedState(lastInteraction)
             val latestForeground by rememberUpdatedState(foreground)
             val latestProtection by rememberUpdatedState(protectScreen)
@@ -330,7 +335,16 @@ private fun AuthenticationContent(
             val protecting = privacy.grant != null || privacy.prompt != null || privacy.showSettings
             LaunchedEffect(protecting) { latestProtection(protecting) }
             LaunchedEffect(state.session, privacy.reload, contentRevision.sensitiveVersion, foreground, signalRState) {
-                try { privacy.settings = PrivacyClient.settings(state.session) }
+                try {
+                    val settings = PrivacyClient.settings(state.session)
+                    val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                    if (current?.session === state.session &&
+                        sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+                    ) {
+                        privacy.settings = settings
+                        dashboardState.archiveAvailability.applySections(settings.hasArchivedChats)
+                    }
+                }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (failure: PrivacyFailure) { if (failure.status == 401) sendOtp.onConversationUnauthorized(state.session) }
                 catch (_: Exception) { /* Keep public chat usable offline. */ }
@@ -387,11 +401,17 @@ private fun AuthenticationContent(
                     }
                 }
             }
-            val historyGateway = remember(sendOtp) {
+            val historyGateway = remember(sendOtp, chat) {
                 MessageHistoryGateway { session, conversationId, pageNumber, pageSize ->
-                    sendOtp.loadMessageHistory(
-                        session, conversationId, pageNumber, pageSize
-                    )
+                    val result = sendOtp.loadMessageHistory(session, conversationId, pageNumber, pageSize)
+                    if (result == MessageHistoryResult.Restricted &&
+                        chat.selection?.conversationId == conversationId &&
+                        (sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === session
+                    ) {
+                        // Access denied in a chat also retires its retained dashboard preview.
+                        latestDashboardState.invalidate()
+                    }
+                    result
                 }
             }
 
@@ -464,18 +484,11 @@ private fun AuthenticationContent(
                 }
             }
 
-            val status = when (state.validation) {
-                Validation.Pending -> R.string.login_session_validation_pending
-                Validation.Unavailable -> R.string.login_session_validation_unavailable
-                Validation.Confirmed -> null
-            }
-            val sessionNotice = if (status != null) stringResource(status) else null
-
             val actionScope = rememberCoroutineScope()
             var chatAction by remember(state.session) { mutableStateOf<ConversationActionRequest?>(null) }
-            var chatActionBusy by remember(state.session) { mutableStateOf(false) }
             var chatActionNotice by remember(state.session) { mutableStateOf<String?>(null) }
             val selectedChat = chat.selection
+            var contactArchiveOverride by remember(state.session, selectedChat) { mutableStateOf<Boolean?>(null) }
             LaunchedEffect(selectedChat) { if (selectedChat == null) chatAction = null }
             chatAction?.let { request ->
                 ConversationActionDialog(request, onDismiss = { chatAction = null }, onConfirm = {
@@ -484,10 +497,21 @@ private fun AuthenticationContent(
                         (!request.conversation.isLocked || privacy.grant?.valid() == true) &&
                         signalRState == SessionSignalRConnectionState.Connected && !chat.history.fromCache && !chat.history.restricted) {
                         chatActionBusy = true
+                        dashboardState.invalidate()
                         actionScope.launch {
                             try {
                                 when (val result = sendOtp.performConversationAction(state.session, request.conversation.conversationId, request.action)) {
-                                    ConversationActionResult.Success -> chatActionNotice = request.action.successMessage
+                                    ConversationActionResult.Success -> {
+                                        // Update Contact Details without changing the selection used by history requests.
+                                        if (chat.selection === selectedChat) {
+                                            when (request.action) {
+                                                ConversationAction.Archive -> contactArchiveOverride = true
+                                                ConversationAction.Unarchive -> contactArchiveOverride = false
+                                                else -> Unit
+                                            }
+                                        }
+                                        chatActionNotice = request.action.successMessage
+                                    }
                                     ConversationActionResult.Unauthorized -> sendOtp.onConversationUnauthorized(state.session)
                                     is ConversationActionResult.Failure -> chatActionNotice = result.message
                                 }
@@ -537,6 +561,7 @@ private fun AuthenticationContent(
                         },
                         onConversationAction = { chatAction = it },
                         conversationActionBusy = chatActionBusy || privacy.busy,
+                        contactActionsArchived = contactArchiveOverride ?: selectedChat.isArchived,
                         onPrivacyAction = if (privacy.settings != null) ({
                             if (privacy.settings?.pinConfigured == true) privacy.ask(if (selectedChat.isLocked) PrivacyOperation.Remove else PrivacyOperation.Lock, selectedChat.conversationId)
                             else privacy.ask(PrivacyOperation.Setup)
@@ -589,6 +614,15 @@ private fun AuthenticationContent(
                     ChatListScreen(
                         contentPadding = padding,
                         session = state.session,
+                        dashboardState = dashboardState,
+                        isSessionCurrent = {
+                            val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                            current != null && current.session === state.session &&
+                                System.currentTimeMillis() < current.session.expiresAtMillis &&
+                                SystemClock.elapsedRealtime() < current.elapsedDeadline &&
+                                sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+                        },
+                        chatMutationInProgress = chatActionBusy,
                         onLogout = { showLogoutConfirmation = true },
                         onBlockedUsers = { showBlockedUsers = true },
                         darkTheme = darkTheme,
@@ -609,11 +643,10 @@ private fun AuthenticationContent(
                         },
                         refreshKey = dashboardRefresh,
                         liveRevision = contentRevision.version,
-                        sensitiveRevision = contentRevision.sensitiveVersion,
+                        sensitiveRevision = dashboardSensitiveRevision,
                         loadConversations = sendOtp::loadConversations,
                         performAction = sendOtp::performConversationAction,
                         highlightedConversationId = highlightedConversationId,
-                        sessionNotice = sessionNotice,
                         signalRState = signalRState,
                         privacy = privacy,
                         onExitPrivacy = { exitPrivacy() },
