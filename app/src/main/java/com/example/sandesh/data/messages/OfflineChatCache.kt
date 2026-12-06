@@ -1,3 +1,4 @@
+// Stores encrypted, session-scoped conversation and message snapshots for offline use.
 package com.example.sandesh.data.messages
 
 import com.example.sandesh.model.Attachment
@@ -13,6 +14,7 @@ import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -102,7 +104,9 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
     suspend fun saveConversations(ticket: Ticket, page: Int, conversations: List<ConversationSummary>) {
         access(ticket) { dir ->
             if (page !in 1..MaxPages || conversations.any { it.isLocked || it.isArchived }) return@access null
-            val previous = readArray(dir, ticket, "page-$page")?.let(::decodeConversations).orEmpty()
+            val name = "page-$page"
+            val previousPage = readArray(dir, ticket, name)
+            val previous = previousPage?.let(::decodeConversations).orEmpty()
             val retained = conversations.map { it.conversationId }.toSet()
             // A removed row may have become locked/deleted/archived. Discard its old history.
             previous.filter { it.conversationId !in retained }.forEach {
@@ -121,7 +125,9 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             }
             val values = JSONArray()
             conversations.forEach { values.put(encodeConversation(it)) }
-            write(dir, ticket, "page-$page", values.toString())
+            val serialized = values.toString()
+            // Finish pruning before deciding whether the committed page already matches.
+            if (previousPage?.toString() != serialized) write(dir, ticket, name, serialized)
             Unit
         }
     }
@@ -226,6 +232,7 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
 
     private suspend fun <T> access(ticket: Ticket, block: (File) -> T?): T? = withContext(Dispatchers.IO) {
         synchronized(diskLock) {
+            coroutineContext.ensureActive()
             if (!isCurrent(ticket) || !purgeIfRequired() || !isCurrent(ticket)) return@synchronized null
             try {
                 val dir = File(root, ticket.namespace)

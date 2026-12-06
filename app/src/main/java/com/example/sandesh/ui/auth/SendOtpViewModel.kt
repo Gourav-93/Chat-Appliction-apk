@@ -37,6 +37,7 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -105,6 +106,7 @@ internal class SendOtpViewModel(
 
     private var sessionGeneration = 0L
     private var pendingSession: PendingSession? = null
+    private var restoredPagePreparationOwner: SessionRecord? = null
     private var invalidationIntent: InvalidationIntent? = null
     private var validationJob: Job? = null
     private var lastValidationAt: Long? = null
@@ -547,6 +549,7 @@ internal class SendOtpViewModel(
         }
 
         val state = AuthenticationState.Authenticated(session, deadline, validation, storageGeneration)
+        restoredPagePreparationOwner = session.takeIf { validation == Validation.Pending }
         offlineCache?.bind(session, contentRevision.value.sensitiveVersion)
         authenticationState = state
         lastValidationAt = if (validation == Validation.Confirmed) SystemClock.elapsedRealtime() else null
@@ -680,6 +683,7 @@ internal class SendOtpViewModel(
     }
 
     private fun retireOfflineCache() {
+        restoredPagePreparationOwner = null
         offlineCache?.retire()
         viewModelScope.launch { offlineCache?.flushInvalidation() }
     }
@@ -724,29 +728,54 @@ internal class SendOtpViewModel(
         val cache = offlineCache
         cache?.observeSensitiveRevision(revision)
         val ticket = if (section == ConversationSection.Normal) cache?.ticket(expectedSession) else null
-        val result = ConversationClient.getConversations(expectedSession, page, section)
-        currentCoroutineContext().ensureActive()
-        if (!ownsOfflineRequest(expectedSession, revision)) {
-            return ConversationResult.Failure("Chat access changed. Please refresh.")
+        val preparedPage = if (page == 1 && restoredPagePreparationOwner === expectedSession &&
+            cache != null && ticket != null && cache.isCurrent(ticket) &&
+            !com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)
+        ) {
+            restoredPagePreparationOwner = null
+            // A live response can cancel this read without joining a blocking disk operation.
+            viewModelScope.async { cache.readConversations(ticket, page) }
+        } else null
+        val accessChanged = ConversationResult.Failure("Chat access changed. Please refresh.")
+
+        try {
+            val result = ConversationClient.getConversations(expectedSession, page, section)
+            currentCoroutineContext().ensureActive()
+            if (!ownsOfflineRequest(expectedSession, revision)) return accessChanged
+
+            val response = when (result) {
+                is ConversationResult.Success -> {
+                    preparedPage?.cancel()
+                    if (cache != null && ticket != null) cache.saveConversations(ticket, page, result.conversations)
+                    result
+                }
+                ConversationResult.Unauthorized -> {
+                    invalidateOfflineContents()
+                    result
+                }
+                is ConversationResult.Failure -> {
+                    if (result.accessDenied) invalidateOfflineContents()
+                    if (result.allowCached && !result.accessDenied && cache != null && ticket != null) {
+                        if (!cache.isCurrent(ticket)) return accessChanged
+                        if (com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)) return accessChanged
+                        // A prepared miss is also a completed lookup. Do not read the same page twice.
+                        val cached = if (preparedPage == null) cache.readConversations(ticket, page) else preparedPage.await()
+                        cached?.let { ConversationResult.Success(it, fromCache = true) } ?: result
+                    } else result
+                }
+            }
+
+            currentCoroutineContext().ensureActive()
+            if (!ownsOfflineRequest(expectedSession, revision)) return accessChanged
+            if (response is ConversationResult.Success && ticket != null) {
+                if (cache?.isCurrent(ticket) != true ||
+                    (response.fromCache && com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession))
+                ) return accessChanged
+            }
+            return response
+        } finally {
+            preparedPage?.cancel()
         }
-        val response = when (result) {
-            is ConversationResult.Success -> {
-                if (cache != null && ticket != null) cache.saveConversations(ticket, page, result.conversations)
-                result
-            }
-            ConversationResult.Unauthorized -> {
-                invalidateOfflineContents()
-                result
-            }
-            is ConversationResult.Failure -> {
-                if (result.accessDenied) invalidateOfflineContents()
-                if (result.allowCached && cache != null && ticket != null) {
-                    cache.readConversations(ticket, page)?.let { ConversationResult.Success(it, fromCache = true) } ?: result
-                } else result
-            }
-        }
-        return if (ownsOfflineRequest(expectedSession, revision)) response
-        else ConversationResult.Failure("Chat access changed. Please refresh.")
     }
 
     suspend fun performConversationAction(
