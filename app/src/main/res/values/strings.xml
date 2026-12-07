@@ -98,6 +98,12 @@
     <string name="chat_attachments_gallery">Gallery</string>
     <string name="chat_attachments_location">Location</string>
     <string name="chat_attachments_document">Document</string>
+    <string name="chat_image_open">Open image</string>
+    <string name="chat_image_loading">Loading image…</string>
+    <string name="chat_image_retry">Retry preview</string>
+    <string name="chat_attachment_unavailable">Attachment unavailable</string>
+    <string name="chat_document_save">Save file</string>
+    <string name="chat_document_metadata">%1$s · %2$s</string>
     <string name="chat_composer_camera">Open camera</string>
     <string name="chat_composer_send">Send message</string>
     <string name="chat_composer_retry">Retry message</string>

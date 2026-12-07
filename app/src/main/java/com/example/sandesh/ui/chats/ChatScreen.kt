@@ -38,6 +38,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,11 +66,15 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -129,6 +134,15 @@ import java.util.TimeZone
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlinx.coroutines.launch
+
+private class TypingFooterAnchor(
+    val session: SessionRecord,
+    val conversationId: Int,
+    val messageId: Int,
+    val firstItemKey: Any,
+    val firstItemOffset: Int,
+    val viewportHeight: Int,
+)
 
 internal fun shouldAutoLoadOlder(
     firstVisibleItemIndex: Int,
@@ -220,6 +234,8 @@ internal fun ChatScreen(
     var previousLastId by previousIdState
     var pendingJumpId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
     var highlightedMessageId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
+    var replyScrollJob by remember(session, selection.conversationId) { mutableStateOf<Job?>(null) }
+    var typingAnchor by remember(session, selection.conversationId) { mutableStateOf<TypingFooterAnchor?>(null) }
 
     LaunchedEffect(history.messages.lastOrNull()?.id, history.isLoading) {
         val last = history.messages.lastOrNull()
@@ -231,6 +247,7 @@ internal fun ChatScreen(
                     (nearBottom || last.senderId.equals(session.userId, ignoreCase = true)))
             previousLastId = last.id
             if (shouldScroll) {
+                typingAnchor = null
                 val prefixItems =
                     (if (history.hasMore || history.isLoadingOlder) 1 else 0) +
                             (if (history.error != null) 1 else 0)
@@ -241,6 +258,8 @@ internal fun ChatScreen(
     }
 
     fun jumpToMessage(id: Int) {
+        // A reply owns the next scroll as soon as it is requested, even before its animation starts.
+        typingAnchor = null
         val index = history.messages.indexOfFirst { it.id == id }
         if (index < 0) {
             if (history.hasMore && !history.isLoadingOlder) {
@@ -253,7 +272,7 @@ internal fun ChatScreen(
         }
         // Date separators share their message item. The typing footer sits outside the list.
         val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) + (if (history.error != null) 1 else 0)
-        coroutineScope.launch {
+        replyScrollJob = coroutineScope.launch {
             listState.animateScrollToItem(prefix + index)
             highlightedMessageId = id
             delay(1_400L)
@@ -491,10 +510,89 @@ internal fun ChatScreen(
                             latest.offset + latest.size <= endWithFooter + 2 * footerHeightPx
                 }
             }
-            val showTypingFooter = participantActivity.typing && connected && !history.fromCache &&
+            val typingEligible = participantActivity.typing && connected && !history.fromCache &&
                     !history.restricted && (!selection.isLocked || privacyAuthorized) && blockControl.canCompose &&
                     !history.isLoading && history.loadedPage > 0 && historyHeightPx >= 2 * footerHeightPx &&
-                    (if (latestMessageId == null) history.error == null else nearLatestMessage)
+                    (latestMessageId != null || history.error == null)
+            var showTypingFooter by remember(session, selection.conversationId, typingEligible) { mutableStateOf(false) }
+            var anchorRejected by remember(session, selection.conversationId, typingEligible, latestMessageId) {
+                mutableStateOf(false)
+            }
+            val latestHistoryHeightPx by rememberUpdatedState(historyHeightPx)
+            val latestNearMessage by rememberUpdatedState(nearLatestMessage)
+            val currentSession by rememberUpdatedState(session)
+            val currentConversationId by rememberUpdatedState(selection.conversationId)
+            val currentHistory by rememberUpdatedState(history)
+            val currentTypingEligible by rememberUpdatedState(typingEligible)
+
+            fun canAnchor(messageId: Int) = currentTypingEligible && initialScrollComplete &&
+                    previousLastId == messageId && currentHistory.messages.lastOrNull()?.id == messageId &&
+                    !currentHistory.isLoading && !currentHistory.isLoadingOlder && pendingJumpId == null &&
+                    replyScrollJob?.isActive != true && highlightedMessageId == null && !listState.isScrollInProgress
+
+            fun firstVisibleKey() = listState.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.index == listState.firstVisibleItemIndex }?.key
+
+            LaunchedEffect(session, selection.conversationId, typingEligible, latestMessageId) {
+                if (!typingEligible || latestMessageId == null) {
+                    typingAnchor = null
+                    showTypingFooter = typingEligible
+                    return@LaunchedEffect
+                }
+
+                fun atBottom() = !listState.canScrollForward &&
+                        listState.layoutInfo.visibleItemsInfo.lastOrNull()?.key == latestMessageId
+
+                snapshotFlow {
+                    typingAnchor != null || latestNearMessage ||
+                        (atBottom() && (showTypingFooter || (!anchorRejected && canAnchor(latestMessageId))))
+                }.collect { show ->
+                    if (show == showTypingFooter) return@collect
+                    // Save the old viewport and anchor before the footer reduces the list height.
+                    if (show && !anchorRejected && atBottom() && canAnchor(latestMessageId)) {
+                        firstVisibleKey()?.let { key ->
+                            typingAnchor = TypingFooterAnchor(
+                                session, selection.conversationId, latestMessageId, key,
+                                listState.firstVisibleItemScrollOffset, listState.layoutInfo.viewportSize.height,
+                            )
+                        }
+                    }
+                    showTypingFooter = show
+                }
+            }
+
+            val anchor = typingAnchor
+            LaunchedEffect(anchor, footerHeightPx) {
+                if (anchor == null) return@LaunchedEffect
+                fun ownsAnchor() = typingAnchor === anchor && currentSession === anchor.session &&
+                        currentConversationId == anchor.conversationId && showTypingFooter &&
+                        canAnchor(anchor.messageId) && firstVisibleKey() == anchor.firstItemKey &&
+                        listState.firstVisibleItemScrollOffset == anchor.firstItemOffset
+
+                try {
+                    // Keep visibility independent of this wait. Drop the request if layout stalls or scrolling takes over.
+                    val measuredHeight = withTimeoutOrNull(160L) {
+                        snapshotFlow {
+                            val height = listState.layoutInfo.viewportSize.height
+                            when {
+                                !ownsAnchor() -> 0
+                                height < anchor.viewportHeight && height <= latestHistoryHeightPx - footerHeightPx -> height
+                                else -> null
+                            }
+                        }.first { it != null }
+                    }
+                    if (measuredHeight != null && measuredHeight > 0 && ownsAnchor()) {
+                        if (listState.canScrollForward) {
+                            listState.scrollBy((anchor.viewportHeight - measuredHeight).toFloat())
+                        }
+                    } else if (typingAnchor === anchor) {
+                        // Avoid rearming from the footer's own resize after a rejected adjustment.
+                        anchorRejected = true
+                    }
+                } finally {
+                    if (typingAnchor === anchor) typingAnchor = null
+                }
+            }
             val footerSpace = if (showTypingFooter) typingFooterHeight else 0.dp
 
             when {
@@ -741,6 +839,15 @@ private fun MessageBubble(
         message.text.isNotBlank() -> message.text
         else -> stringResource(R.string.chat_message_unsupported)
     }
+    val imageOnly = !message.isDeletedForEveryone && message.text.isBlank() && message.location == null &&
+        message.replyPreview == null && message.editedAt.isNullOrBlank() &&
+        message.attachments.isNotEmpty() && message.attachments.all { it.isImage }
+    val imageOwnsMetadata = imageOnly && message.attachments.size == 1
+    val receiptLevel = if (outgoing && !message.isDeletedForEveryone) message.receiptLevel(receipt) else null
+    val timestamp = messageTimeLabel(message.sentAt)
+    val imageMetadata: (@Composable (Boolean) -> Unit)? = if (imageOwnsMetadata) {
+        { onImage -> MessageMetadata(timestamp, receiptLevel, metadataColor, onImage = onImage) }
+    } else null
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (outgoing) Arrangement.End else Arrangement.Start,
@@ -762,7 +869,8 @@ private fun MessageBubble(
             contentColor = bubbleTextColor,
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                modifier = if (imageOnly) Modifier.padding(if (highlighted) 5.dp else 3.dp)
+                else Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 message.replyPreview?.takeIf { !message.isDeletedForEveryone }?.let { preview ->
@@ -791,7 +899,11 @@ private fun MessageBubble(
                         }
                     }
                 }
-                MediaMessageContent(message, session, connected, mediaAuthorized, inlineCardColor = insetColor)
+                MediaMessageContent(
+                    message, session, connected, mediaAuthorized,
+                    inlineCardColor = insetColor, darkTheme = darkTheme, onMessageLongClick = onLongClick,
+                    imageMetadata = imageMetadata,
+                )
                 if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
                     style = if (!message.isDeletedForEveryone && isEmojiOnlyMessage(message.text)) {
@@ -803,21 +915,8 @@ private fun MessageBubble(
                 if (!message.editedAt.isNullOrBlank() && !message.isDeletedForEveryone) {
                     Text("Edited", style = MaterialTheme.typography.labelSmall, color = metadataColor)
                 }
-                // Keep metadata below the content and allow it to wrap on narrow screens.
-                FlowRow(
-                    modifier = Modifier.align(Alignment.End),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = messageTimeLabel(message.sentAt),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = metadataColor,
-                    )
-                    if (outgoing && !message.isDeletedForEveryone) {
-                        ReceiptIndicator(message.receiptLevel(receipt))
-                    }
+                if (!imageOwnsMetadata) {
+                    MessageMetadata(timestamp, receiptLevel, metadataColor, modifier = Modifier.align(Alignment.End))
                 }
             }
         }
@@ -825,14 +924,43 @@ private fun MessageBubble(
 }
 
 @Composable
-private fun ReceiptIndicator(level: ReceiptLevel) {
+private fun MessageMetadata(
+    timestamp: String,
+    receipt: ReceiptLevel?,
+    textColor: Color,
+    modifier: Modifier = Modifier,
+    onImage: Boolean = false,
+) {
+    FlowRow(
+        modifier = modifier.then(if (onImage) {
+            Modifier.clip(RoundedCornerShape(8.dp)).background(ChatsCharcoal).padding(horizontal = 6.dp, vertical = 3.dp)
+        } else Modifier),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = timestamp,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (onImage) Color.White else textColor,
+        )
+        if (receipt != null) ReceiptIndicator(receipt, onImage)
+    }
+}
+
+@Composable
+private fun ReceiptIndicator(level: ReceiptLevel, onImage: Boolean) {
     val label = when (level) {
         ReceiptLevel.Sent -> "Sent"
         ReceiptLevel.Delivered -> "Delivered"
         ReceiptLevel.Read -> "Read"
     }
-    val color = if (level == ReceiptLevel.Read) Color(0xFF087BCD)
-    else MaterialTheme.colorScheme.onSurfaceVariant
+    val color = when {
+        level == ReceiptLevel.Read && onImage -> Color(0xFF82CDFF)
+        level == ReceiptLevel.Read -> Color(0xFF087BCD)
+        onImage -> Color.White
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
     val sent = level == ReceiptLevel.Sent
     Canvas(
         Modifier
