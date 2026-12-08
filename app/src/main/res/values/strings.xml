@@ -99,6 +99,39 @@
     <string name="chat_attachments_location">Location</string>
     <string name="chat_attachments_document">Document</string>
     <string name="chat_image_open">Open image</string>
+    <string name="chat_image_preview_title">Preview selected images</string>
+    <string name="chat_document_preview_title">Preview selected documents</string>
+    <string name="chat_document_review">Review documents</string>
+    <string name="chat_document_remove">Remove document</string>
+    <string name="chat_document_preview_position">Document %1$d of %2$d</string>
+    <string name="chat_document_upload_progress">Documents uploaded: %1$d of %2$d</string>
+    <plurals name="chat_document_drafts">
+        <item quantity="one">%d document selected</item>
+        <item quantity="other">%d documents selected</item>
+    </plurals>
+    <plurals name="chat_document_preview_images">
+        <item quantity="one">%d image also attached</item>
+        <item quantity="other">%d images also attached</item>
+    </plurals>
+    <string name="chat_image_caption">Add a caption…</string>
+    <string name="chat_image_remove">Remove image</string>
+    <string name="chat_image_remove_all">Remove all attachments</string>
+    <string name="chat_image_preview_position">Image %1$d of %2$d</string>
+    <string name="chat_image_review">Review images</string>
+    <string name="chat_image_upload_progress">Images uploaded: %1$d of %2$d</string>
+    <plurals name="chat_image_drafts">
+        <item quantity="one">%d image selected</item>
+        <item quantity="other">%d images selected</item>
+    </plurals>
+    <plurals name="chat_image_preview_documents">
+        <item quantity="one">%d document also attached</item>
+        <item quantity="other">%d documents also attached</item>
+    </plurals>
+    <string name="chat_image_viewer_title">Image viewer</string>
+    <string name="chat_image_viewer_photo">Photo</string>
+    <string name="chat_image_save">Save image</string>
+    <string name="chat_image_hide_controls">Hide image controls</string>
+    <string name="chat_image_show_controls">Show image controls</string>
     <string name="chat_image_loading">Loading image…</string>
     <string name="chat_image_retry">Retry preview</string>
     <string name="chat_attachment_unavailable">Attachment unavailable</string>

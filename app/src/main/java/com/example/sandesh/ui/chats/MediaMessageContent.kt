@@ -1,4 +1,4 @@
-// Renders chat attachments and locations, including image viewing and file export.
+// Renders chat attachments and locations, including full-screen image viewing and file export.
 package com.example.sandesh.ui.chats
 
 import android.content.Intent
@@ -9,12 +9,15 @@ import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.SubcomposeLayout
@@ -26,25 +29,37 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.attachments.AttachmentClient
 import com.example.sandesh.data.attachments.AttachmentFailure
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.Attachment
+import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsTeal
 import kotlinx.coroutines.CancellationException
@@ -67,6 +82,7 @@ internal fun MediaMessageContent(
     darkTheme: Boolean = false,
     onMessageLongClick: (() -> Unit)? = null,
     imageMetadata: (@Composable (Boolean) -> Unit)? = null,
+    imagePreviewWidth: Dp = Dp.Infinity,
 ) {
     if (message.isDeletedForEveryone) return
     val context = LocalContext.current
@@ -95,12 +111,22 @@ internal fun MediaMessageContent(
                 darkTheme = darkTheme,
                 onMessageLongClick = onMessageLongClick,
                 imageMetadata = imageMetadata,
+                imagePreviewWidth = imagePreviewWidth,
             ) {
                 if (connected && authorized()) activeImage = item.id
             }
         }
     }
-    if (index >= 0 && viewerAllowed) {
+    if (index >= 0 && viewerAllowed && inlineCardColor != null) {
+        val image = images[index]
+        val closeViewer = { activeImage = null }
+        ChatImageViewerWindow(onDismiss = closeViewer) {
+            key(session, image.id) {
+                AttachmentRow(image, session, connected, authorized, viewer = true, onCloseViewer = closeViewer)
+            }
+        }
+    } else if (index >= 0 && viewerAllowed) {
+        // Keep the shared media viewer in Contact Details on its existing presentation.
         Dialog(onDismissRequest = { activeImage = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxWidth().padding(12.dp), shape = MaterialTheme.shapes.large) {
                 Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -148,10 +174,12 @@ private fun AttachmentRow(
     connected: Boolean,
     authorized: () -> Boolean,
     viewer: Boolean = false,
+    onCloseViewer: (() -> Unit)? = null,
     cardColor: Color? = null,
     darkTheme: Boolean = false,
     onMessageLongClick: (() -> Unit)? = null,
     imageMetadata: (@Composable (Boolean) -> Unit)? = null,
+    imagePreviewWidth: Dp = Dp.Infinity,
     onOpenImage: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -159,13 +187,15 @@ private fun AttachmentRow(
     val permitted by rememberUpdatedState(authorized)
     val online by rememberUpdatedState(connected)
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
+    val status = remember { mutableStateOf<String?>(null) }
+    var error by status
+    val saveStatus = if (onCloseViewer == null) status else remember { mutableStateOf<String?>(null) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var confirm by remember { mutableStateOf(false) }
     var retryPreview by remember { mutableIntStateOf(0) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         if (uri != null && online && permitted() && !busy) {
-            busy = true; error = null
+            busy = true; saveStatus.value = null
             scope.launch {
                 try {
                     val bytes = AttachmentClient.download(session, item)
@@ -173,10 +203,10 @@ private fun AttachmentRow(
                         if (!online || !permitted()) throw AttachmentFailure("Access changed.")
                         withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri, "w")?.use { it.write(bytes) }
                             ?: throw AttachmentFailure("Unable to save file.") }
-                        error = "File saved to selected location."
+                        saveStatus.value = "File saved to selected location."
                     } finally { bytes.fill(0) }
                 } catch (c: CancellationException) { throw c }
-                catch (e: Exception) { error = (e as? AttachmentFailure)?.message ?: "Download failed." }
+                catch (e: Exception) { saveStatus.value = (e as? AttachmentFailure)?.message ?: "Download failed." }
                 finally { busy = false }
             }
         }
@@ -196,8 +226,17 @@ private fun AttachmentRow(
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw AttachmentFailure("Invalid image.")
                         var sample = 1
-                        val limit = if (viewer) 2048 else 512
-                        while (bounds.outWidth / sample > limit || bounds.outHeight / sample > limit) sample *= 2
+                        val inlinePreview = !viewer && cardColor != null
+                        val edgeLimit = when {
+                            viewer -> 2048
+                            inlinePreview -> 1536
+                            else -> 512
+                        }
+                        // Allow sharper inline crops while keeping their decoded memory bounded.
+                        val pixelLimit = if (inlinePreview) 1_048_576L else Long.MAX_VALUE
+                        while (bounds.outWidth / sample > edgeLimit || bounds.outHeight / sample > edgeLimit ||
+                            (bounds.outWidth / sample).toLong() * (bounds.outHeight / sample) > pixelLimit
+                        ) sample *= 2
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
                             ?: throw AttachmentFailure("Invalid image.")
                     }
@@ -209,12 +248,24 @@ private fun AttachmentRow(
         finally { busy = false }
     }
     when {
+        onCloseViewer != null -> ChatImageViewerContent(
+            bitmap = bitmap?.takeIf { canPreview },
+            previewError = error,
+            saveNotice = saveStatus.value,
+            busy = busy,
+            canSave = canPreview && !busy,
+            onBack = onCloseViewer,
+            onSave = { if (online && permitted() && !busy) confirm = true },
+        ) {
+            if (online && permitted() && !busy) retryPreview++
+        }
         cardColor != null && item.isImage -> {
             val preview = bitmap?.takeIf { canPreview }
             if (preview != null) {
                 MessageImage(
                     bitmap = preview,
                     fileName = item.fileName,
+                    preferredWidth = imagePreviewWidth,
                     onOpen = { if (online && permitted()) onOpenImage() },
                     onLongClick = onMessageLongClick,
                     metadata = imageMetadata,
@@ -293,12 +344,168 @@ private fun AttachmentRow(
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
 }
 
+@Composable
+private fun ChatImageViewerWindow(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            dismissOnClickOutside = false,
+            securePolicy = SecureFlagPolicy.Inherit,
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            windowTitle = stringResource(R.string.chat_image_viewer_title),
+        ),
+    ) {
+        val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            // Style only this dialog window. The chat window keeps its existing system bars.
+            dialogWindow?.let { window ->
+                @Suppress("DEPRECATION")
+                window.statusBarColor = Color.Transparent.toArgb()
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = Color.Transparent.toArgb()
+                WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+        content()
+    }
+}
+
+@Composable
+private fun ChatImageViewerContent(
+    bitmap: Bitmap?,
+    previewError: String?,
+    saveNotice: String?,
+    busy: Boolean,
+    canSave: Boolean,
+    onBack: () -> Unit,
+    onSave: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    var controlsVisible by remember { mutableStateOf(true) }
+    val notices = remember { SnackbarHostState() }
+    LaunchedEffect(saveNotice) {
+        saveNotice?.let { notices.showSnackbar(it) }
+    }
+
+    Box(
+        Modifier.fillMaxSize()
+            .background(ChatsCharcoal)
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
+        if (bitmap != null) {
+            val image = remember(bitmap) { bitmap.asImageBitmap() }
+            val toggleLabel = stringResource(
+                if (controlsVisible) R.string.chat_image_hide_controls else R.string.chat_image_show_controls,
+            )
+            // Measure the image against the full safe viewport. The toolbar never participates in that measurement.
+            BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val ratio = bitmap.width.toFloat() / bitmap.height
+                val width = minOf(maxWidth, maxHeight * ratio)
+                val height = minOf(maxHeight, width / ratio)
+                Image(
+                    bitmap = image,
+                    contentDescription = stringResource(R.string.chat_image_viewer_photo),
+                    modifier = Modifier.size(width, height).clickable(
+                        interactionSource = null,
+                        indication = null,
+                        onClickLabel = toggleLabel,
+                        onClick = { controlsVisible = !controlsVisible },
+                    ),
+                    contentScale = ContentScale.Fit,
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
+        } else {
+            Column(
+                Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (previewError == null) {
+                    val loading = stringResource(R.string.chat_image_loading)
+                    CircularProgressIndicator(
+                        Modifier.semantics { contentDescription = loading },
+                        color = ChatsDarkAccent,
+                    )
+                } else {
+                    Text(previewError, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+                    TextButton(
+                        enabled = !busy,
+                        onClick = onRetry,
+                        colors = ButtonDefaults.textButtonColors(contentColor = ChatsDarkAccent),
+                    ) { Text(stringResource(R.string.chat_image_retry)) }
+                }
+            }
+        }
+
+        if (controlsVisible || bitmap == null) {
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            Row(
+                Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                ImageViewerAction(stringResource(R.string.chat_back), onClick = onBack) { color ->
+                    scale(if (rtl) -1f else 1f, 1f, pivot = Offset(12f, 12f)) {
+                        drawViewerLine(color, 20f, 12f, 4f, 12f)
+                        drawViewerLine(color, 4f, 12f, 11f, 5f)
+                        drawViewerLine(color, 4f, 12f, 11f, 19f)
+                    }
+                }
+                ImageViewerAction(stringResource(R.string.chat_image_save), canSave, onSave) { color ->
+                    drawViewerLine(color, 12f, 4f, 12f, 15f)
+                    drawViewerLine(color, 7f, 10f, 12f, 15f)
+                    drawViewerLine(color, 12f, 15f, 17f, 10f)
+                    drawViewerLine(color, 5f, 20f, 19f, 20f)
+                }
+            }
+        }
+        if (busy && (bitmap != null || previewError != null)) {
+            LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), color = ChatsDarkAccent)
+        }
+        SnackbarHost(notices, modifier = Modifier.align(Alignment.BottomCenter))
+    }
+}
+
+@Composable
+private fun ImageViewerAction(
+    label: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+    glyph: DrawScope.(Color) -> Unit,
+) {
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(48.dp).semantics { contentDescription = label },
+        colors = IconButtonDefaults.iconButtonColors(
+            containerColor = ChatsCharcoal,
+            contentColor = Color.White,
+            disabledContainerColor = ChatsCharcoal,
+            disabledContentColor = Color.White.copy(alpha = 0.45f),
+        ),
+    ) {
+        val color = LocalContentColor.current
+        Canvas(Modifier.size(24.dp)) {
+            val unit = size.width / 24f
+            scale(unit, unit, pivot = Offset.Zero) { glyph(color) }
+        }
+    }
+}
+
+private fun DrawScope.drawViewerLine(color: Color, x1: Float, y1: Float, x2: Float, y2: Float) =
+    drawLine(color, Offset(x1, y1), Offset(x2, y2), strokeWidth = 2f, cap = StrokeCap.Round)
+
 private enum class MessageImageSlot { Preview, Overlay, Footer }
 
 @Composable
 private fun MessageImage(
     bitmap: Bitmap,
     fileName: String,
+    preferredWidth: Dp,
     onOpen: () -> Unit,
     onLongClick: (() -> Unit)?,
     metadata: (@Composable (Boolean) -> Unit)?,
@@ -306,35 +513,26 @@ private fun MessageImage(
     val openLabel = stringResource(R.string.chat_image_open)
     val windowHeight = LocalWindowInfo.current.containerSize.height
     SubcomposeLayout { constraints ->
-        val widthLimit = if (constraints.hasBoundedWidth) constraints.maxWidth else bitmap.width
-        // The pane width caps tall previews. The window budget also keeps them compact in landscape.
-        val windowBudget = if (windowHeight > 0) (windowHeight * 0.65f).roundToInt() else Constraints.Infinity
-        val heightLimit = minOf(constraints.maxHeight, (widthLimit * 4f / 3f).roundToInt(), windowBudget)
-
-        fun fitImage(height: Int): IntSize {
-            if (widthLimit == 0 || height == 0) return IntSize.Zero
-            val scale = minOf(widthLimit.toFloat() / bitmap.width, height.toFloat() / bitmap.height)
-            return IntSize(
-                (bitmap.width * scale).roundToInt().coerceIn(1, widthLimit),
-                (bitmap.height * scale).roundToInt().coerceIn(1, height),
-            )
-        }
-
-        val fullSize = fitImage(heightLimit)
+        val imageWidth = minOf(constraints.maxWidth, preferredWidth.roundToPx())
+        // Match the reference's portrait frame and leave room for landscape images and panoramas.
+        val frameRatio = (bitmap.width.toFloat() / bitmap.height).coerceIn(5f / 7f, 2f)
+        // In shallow windows, shorten the crop while keeping the pane-based width.
+        val windowBudget = if (windowHeight > 0) (windowHeight * 0.60f).roundToInt() else Constraints.Infinity
+        val frameHeight = minOf((imageWidth / frameRatio).roundToInt(), constraints.maxHeight, windowBudget)
         val inset = 4.dp.roundToPx()
         // Measure the entire chip without wrapping. Use a wrapping footer when it cannot fit.
         val overlay = metadata?.let { content ->
             subcompose(MessageImageSlot.Overlay) { content(true) }.single().measure(Constraints())
-        }?.takeIf { it.width + 2 * inset <= fullSize.width && it.height + 2 * inset <= fullSize.height / 2 }
+        }?.takeIf { it.width + 2 * inset <= imageWidth && it.height + 2 * inset <= frameHeight / 2 }
         val footer = if (metadata != null && overlay == null) {
             subcompose(MessageImageSlot.Footer) { metadata(false) }.single().measure(
                 constraints.copy(minWidth = 0, minHeight = 0),
             )
         } else null
 
-        val imageSize = if (footer != null && constraints.hasBoundedHeight) {
-            fitImage(minOf(heightLimit, constraints.maxHeight - footer.height))
-        } else fullSize
+        val imageHeight = if (footer != null && constraints.hasBoundedHeight) {
+            minOf(frameHeight, constraints.maxHeight - footer.height)
+        } else frameHeight
         val image = subcompose(MessageImageSlot.Preview) {
             Image(
                 bitmap.asImageBitmap(),
@@ -343,9 +541,10 @@ private fun MessageImage(
                     .combinedClickable(
                         role = Role.Button, onClickLabel = openLabel, onClick = onOpen, onLongClick = onLongClick,
                     ),
-                contentScale = ContentScale.Fit,
+                contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.Medium,
             )
-        }.single().measure(Constraints.fixed(imageSize.width, imageSize.height))
+        }.single().measure(Constraints.fixed(imageWidth, imageHeight))
         val width = constraints.constrainWidth(maxOf(image.width, footer?.width ?: 0))
         val height = constraints.constrainHeight(image.height + (footer?.height ?: 0))
         layout(width, height) {
@@ -372,7 +571,7 @@ private fun DocumentMessage(
     val saveLabel = stringResource(R.string.chat_document_save)
     val canSave = accessAllowed && item.isAvailable != false && !busy
     val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
-    val kind = documentKind(item)
+    val kind = documentKind(item.fileName, item.contentType)
     val fileType = kind.label ?: item.contentType
     // Without an export tap target, the enclosing message bubble still owns long press.
     Surface(
@@ -411,18 +610,18 @@ private fun DocumentMessage(
     }
 }
 
-private enum class DocumentKind(val label: String?) {
+internal enum class DocumentKind(val label: String?) {
     Pdf("PDF"), Word("DOCX"), Excel("XLSX"), PowerPoint("PPTX"), Text("TXT"), Generic(null),
 }
 
-private fun documentKind(item: Attachment): DocumentKind =
-    when (item.contentType.substringBefore(';').trim().lowercase()) {
+internal fun documentKind(fileName: String, contentType: String): DocumentKind =
+    when (contentType.substringBefore(';').trim().lowercase()) {
         "application/pdf" -> DocumentKind.Pdf
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> DocumentKind.Word
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" -> DocumentKind.Excel
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" -> DocumentKind.PowerPoint
         "text/plain" -> DocumentKind.Text
-        else -> when (item.fileName.substringAfterLast('.', "").lowercase()) {
+        else -> when (fileName.substringAfterLast('.', "").lowercase()) {
             "pdf" -> DocumentKind.Pdf
             "docx" -> DocumentKind.Word
             "xlsx" -> DocumentKind.Excel
@@ -433,8 +632,8 @@ private fun documentKind(item: Attachment): DocumentKind =
     }
 
 @Composable
-private fun DocumentTypeIcon(kind: DocumentKind, color: Color) {
-    Canvas(Modifier.size(24.dp)) {
+internal fun DocumentTypeIcon(kind: DocumentKind, color: Color, iconSize: Dp = 24.dp) {
+    Canvas(Modifier.size(iconSize)) {
         val unit = size.width / 24
         val strokeWidth = 1.5f * unit
         fun point(x: Int, y: Int) = Offset(x * unit, y * unit)

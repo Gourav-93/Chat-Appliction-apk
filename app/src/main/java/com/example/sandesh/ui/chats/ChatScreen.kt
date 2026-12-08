@@ -463,12 +463,13 @@ internal fun ChatScreen(
                         if (canChangeBlock) blockControl.pending = false
                     })
                 } else Column(Modifier.background(messageAreaColor)) {
-                    MediaComposerTools(session, selection.conversationId, composer,
-                        enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
-                        busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
-                        onAttachment = onAttachment, onRemove = onRemoveAttachment, onLocation = onLocation
-                    ) { mediaActions, draftControls ->
-                        key(session, selection.conversationId) {
+                    key(session, selection.conversationId) {
+                        MediaComposerTools(session, selection.conversationId, composer,
+                            enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
+                            busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
+                            onAttachment = onAttachment, onRemove = onRemoveAttachment, onLocation = onLocation,
+                            recipientName = displayName, darkTheme = darkTheme,
+                        ) { mediaActions, draftControls, attachmentPreview ->
                             MessageComposer(
                                 state = composer,
                                 canSend = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && !mediaBusy && (composer.text.isNotBlank() || composer.attachments.isNotEmpty() || composer.location != null),
@@ -476,6 +477,7 @@ internal fun ChatScreen(
                                 darkTheme = darkTheme,
                                 mediaActions = mediaActions,
                                 draftControls = draftControls,
+                                attachmentPreview = attachmentPreview,
                                 onValueChange = onDraftChange,
                                 onSend = onSend,
                                 onDiscardDraft = onDiscardDraft,
@@ -619,7 +621,9 @@ internal fun ChatScreen(
                 else -> {
                     val currentUserId = session.userId
                     // Leave a gutter opposite the bubble, including in split-screen and narrow windows.
-                    val bubbleMaxWidth = ((maxWidth - horizontalPadding * 2f) * 0.86f).coerceIn(0.dp, 320.dp)
+                    val availableWidth = (maxWidth - horizontalPadding * 2f).coerceAtLeast(0.dp)
+                    val bubbleMaxWidth = (availableWidth * 0.86f).coerceAtMost(320.dp)
+                    val imagePreviewWidth = availableWidth * 0.65f
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize().padding(bottom = footerSpace),
@@ -674,6 +678,7 @@ internal fun ChatScreen(
                                 outgoing = message.senderId.equals(currentUserId, ignoreCase = true),
                                 darkTheme = darkTheme,
                                 maxWidth = bubbleMaxWidth,
+                                imagePreviewWidth = imagePreviewWidth,
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
                                 onReplyClick = message.replyToMessageId?.let { replyId ->
@@ -809,6 +814,7 @@ private fun MessageBubble(
     outgoing: Boolean,
     darkTheme: Boolean,
     maxWidth: Dp,
+    imagePreviewWidth: Dp,
     receipt: MessageReceipt?,
     onLongClick: () -> Unit,
     onReplyClick: (() -> Unit)?,
@@ -902,7 +908,7 @@ private fun MessageBubble(
                 MediaMessageContent(
                     message, session, connected, mediaAuthorized,
                     inlineCardColor = insetColor, darkTheme = darkTheme, onMessageLongClick = onLongClick,
-                    imageMetadata = imageMetadata,
+                    imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth,
                 )
                 if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
@@ -989,6 +995,7 @@ private fun MessageComposer(
     darkTheme: Boolean,
     mediaActions: ComposerMediaActions,
     draftControls: @Composable () -> Unit,
+    attachmentPreview: DraftAttachmentPreview,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     onDiscardDraft: () -> Unit,
@@ -1020,6 +1027,14 @@ private fun MessageComposer(
         val previousText = currentField().text
         editingValue = value
         if (value.text != previousText) onValueChange(value.text)
+    }
+    fun applyTypedValue(value: TextFieldValue) {
+        val closed = if (value.text != field.text && value.composition == null && value.selection.collapsed)
+            findEmojiToken(value.text, value.selection.end, closed = true) else null
+        val emoji = closed?.let { catalog?.resolve(it.query)?.emoji }
+        if (closed != null && emoji != null) {
+            applyValue(TextFieldValue(value.text.replaceRange(closed.start, closed.end, emoji), TextRange(closed.start + emoji.length)))
+        } else applyValue(value)
     }
     fun insertEmoji(
         emoji: String,
@@ -1077,6 +1092,69 @@ private fun MessageComposer(
             mediaActions.onCamera()
         }
     }
+
+    val sendButton: @Composable (Boolean, () -> Unit) -> Unit = { enabled, beforeSend ->
+        val sendLabel = stringResource(
+            if (state.uncertain) R.string.chat_composer_retry else R.string.chat_composer_send,
+        )
+        FilledIconButton(
+            onClick = { beforeSend(); onSend() },
+            enabled = enabled,
+            modifier = Modifier.size(ComposerActionSize).semantics { contentDescription = sendLabel },
+            shape = CircleShape,
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = ChatsTeal,
+                contentColor = Color.White,
+                disabledContainerColor = if (darkTheme) scheme.surfaceVariant else ChatsMint,
+                disabledContentColor = scheme.onSurfaceVariant,
+            ),
+        ) {
+            if (state.sending) CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                color = LocalContentColor.current,
+            ) else ComposerIcon(ComposerGlyph.Send)
+        }
+    }
+
+    // The composer and attachment previews share one caption draft and shortcode handler.
+    attachmentPreview(
+        {
+            Surface(shape = RoundedCornerShape(24.dp), color = if (darkTheme) scheme.surfaceVariant else ChatsMint) {
+                Column {
+                    EmojiSuggestionRow(suggestions) { entry ->
+                        if (token != null && catalog != null) insertEmoji(
+                            entry.emoji, start = token.start, end = emojiReplacementEnd(field.text, token, catalog),
+                        )
+                    }
+                    BasicTextField(
+                        value = field,
+                        onValueChange = ::applyTypedValue,
+                        enabled = inputEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = textStyle,
+                        cursorBrush = SolidColor(cursorColor),
+                        maxLines = 2,
+                        decorationBox = { innerTextField ->
+                            Box(
+                                Modifier.heightIn(min = ComposerActionSize).padding(horizontal = 14.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (field.text.isEmpty()) Text(
+                                    stringResource(R.string.chat_image_caption),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = inputColor.copy(alpha = 0.75f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                innerTextField()
+                            }
+                        },
+                    )
+                }
+            }
+        },
+        { beforeSend -> sendButton(canSend, beforeSend) },
+    )
 
     Column {
         // Measure the editor and active panel first, then scroll the supporting controls in the remaining space.
@@ -1139,14 +1217,7 @@ private fun MessageComposer(
                             }
                             BasicTextField(
                                 value = field,
-                                onValueChange = { value ->
-                                    val closed = if (value.text != field.text && value.composition == null && value.selection.collapsed)
-                                        findEmojiToken(value.text, value.selection.end, closed = true) else null
-                                    val emoji = closed?.let { catalog?.resolve(it.query)?.emoji }
-                                    if (closed != null && emoji != null) {
-                                        applyValue(TextFieldValue(value.text.replaceRange(closed.start, closed.end, emoji), TextRange(closed.start + emoji.length)))
-                                    } else applyValue(value)
-                                },
+                                onValueChange = ::applyTypedValue,
                                 enabled = inputEnabled,
                                 modifier = Modifier
                                     .weight(1f)
@@ -1182,26 +1253,8 @@ private fun MessageComposer(
                         if (stackMediaButtons) Row(Modifier.align(Alignment.End)) { mediaButtons() }
                     }
                 }
-                val sendLabel = stringResource(
-                    if (state.uncertain) R.string.chat_composer_retry else R.string.chat_composer_send,
-                )
-                FilledIconButton(
-                    onClick = onSend,
-                    enabled = canSend,
-                    modifier = Modifier.size(ComposerActionSize).semantics { contentDescription = sendLabel },
-                    shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = ChatsTeal,
-                        contentColor = Color.White,
-                        disabledContainerColor = if (darkTheme) scheme.surfaceVariant else ChatsMint,
-                        disabledContentColor = scheme.onSurfaceVariant,
-                    ),
-                ) {
-                    if (state.sending) CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        color = LocalContentColor.current,
-                    ) else ComposerIcon(ComposerGlyph.Send)
-                }
+                // Editable attachments go through the preview. An unconfirmed send keeps its retry path.
+                sendButton(canSend && (state.uncertain || state.attachments.isEmpty())) {}
             }
         }
         if (panelEligible) {
