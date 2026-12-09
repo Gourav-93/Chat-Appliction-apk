@@ -1,18 +1,7 @@
 // Owns composer media launchers, attachment controls, and pre-send previews.
 package com.example.sandesh.ui.chats
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
-import android.location.LocationManager
-import android.location.Location
-import android.location.LocationListener
-import android.os.Bundle
-import android.os.Looper
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.resume
-import android.os.SystemClock
 import android.text.format.Formatter
 import android.view.Window
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -106,7 +95,8 @@ internal fun MediaComposerTools(
     authorized: () -> Boolean,
     onAttachment: (AttachmentDraft) -> Unit,
     onRemove: (String) -> Unit,
-    onLocation: (SharedLocation?) -> Unit,
+    locationSendPending: Boolean,
+    onSendLocation: (SharedLocation) -> Boolean,
     recipientName: String,
     darkTheme: Boolean,
     content: @Composable (ComposerMediaActions, @Composable () -> Unit, DraftAttachmentPreview) -> Unit,
@@ -119,9 +109,7 @@ internal fun MediaComposerTools(
     val latestBusy by rememberUpdatedState(busy)
     var error by remember(session, conversationId) { mutableStateOf<String?>(null) }
     var job by remember(session, conversationId) { mutableStateOf<Job?>(null) }
-    var locationDialog by remember(session, conversationId) { mutableStateOf(false) }
-    var lat by remember(session, conversationId) { mutableStateOf("") }
-    var lon by remember(session, conversationId) { mutableStateOf("") }
+    var locationPickerRequested by remember(session, conversationId) { mutableStateOf(false) }
     val draftPreviews = remember(session, conversationId) { mutableStateMapOf<String, Bitmap>() }
     var preview by remember(session, conversationId) { mutableStateOf<DraftAttachmentSelection?>(null) }
     val cameraDirectory = java.io.File(context.cacheDir, "phase7-camera")
@@ -147,26 +135,7 @@ internal fun MediaComposerTools(
             removed.forEach { java.io.File(cameraDirectory, it).delete() }
         }
     }
-    var locationRequest by remember(session, conversationId) { mutableStateOf(0) }
-    var locating by remember(session, conversationId) { mutableStateOf(false) }
-    LaunchedEffect(locationDialog, locationRequest, enabled) {
-        if (!locationDialog || !enabled || locationRequest == 0) return@LaunchedEffect
-        locating = true; error = null
-        try {
-            val manager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-            val fix = awaitDeviceLocation(manager)
-            if (fix == null) error = "Location unavailable or timed out. Enable device location and retry."
-            else if (permitted() && allowed) { lat = fix.latitude.toString(); lon = fix.longitude.toString() }
-        } catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { error = "Unable to access device location." }
-        finally { locating = false }
-    }
-    fun useRecentLocation() {
-        if (!locating && locationDialog && allowed && permitted()) locationRequest++
-    }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-        if (grants.values.any { it }) useRecentLocation() else error = "Location permission denied. Enter coordinates manually."
-    }
+
     fun selectFiles(uris: List<android.net.Uri>, capture: java.io.File? = null) {
         if (uris.isEmpty() || !allowed || !permitted() || latest.sending || latest.uncertain || job?.isActive == true) {
             if (capture != null) {
@@ -243,7 +212,7 @@ internal fun MediaComposerTools(
     }
     LaunchedEffect(enabled) {
         if (!enabled) {
-            locationDialog = false
+            locationPickerRequested = false
             preview = null
             job?.cancel()
             if (!permitted()) draftPreviews.clear()
@@ -296,12 +265,6 @@ internal fun MediaComposerTools(
                 }
             }
         }
-        composer.location?.let { point ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Location selected", style = MaterialTheme.typography.bodySmall)
-                TextButton(enabled = !busy && !composer.sending && !composer.uncertain, onClick = { onLocation(null) }) { Text("Remove") }
-            }
-        }
         if (busy) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text("Uploading or cancelling…", style = MaterialTheme.typography.bodySmall)
@@ -310,9 +273,9 @@ internal fun MediaComposerTools(
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
 
-    // Location can replace an existing location draft and does not share the camera-file guard.
-    fun canPickOrCapture() = allowed && !latestBusy && cameraFile == null && latest.location == null && !latest.uncertain
-    fun canShareLocation() = allowed && !latestBusy && latest.attachments.isEmpty() && !latest.uncertain
+    // Location retains its existing attachment eligibility and has its own pending send.
+    fun canPickOrCapture() = allowed && !latestBusy && cameraFile == null && !latest.uncertain
+    fun canShareLocation() = allowed && !latestBusy && latest.attachments.isEmpty() && !latest.uncertain && !locationSendPending
 
     // Keep launchers here and recheck the current eligibility when a panel action is invoked.
     fun launchPicker(mimeTypes: Array<String>) {
@@ -334,11 +297,8 @@ internal fun MediaComposerTools(
             },
             onLocation = openLocation@{
                 if (!canShareLocation() || !permitted()) return@openLocation
-                lat = latest.location?.latitude?.toString().orEmpty()
-                lon = latest.location?.longitude?.toString().orEmpty()
-                locationRequest = 0
                 error = null
-                locationDialog = true
+                locationPickerRequested = true
             },
             onCamera = capture@{
                 if (!canPickOrCapture() || !permitted()) return@capture
@@ -418,23 +378,21 @@ internal fun MediaComposerTools(
             }
         }
     }
-    if (locationDialog) {
-        val point = lat.toDoubleOrNull()?.let { a -> lon.toDoubleOrNull()?.let { b -> SharedLocation(a,b) } }?.takeIf { it.isValid() }
-        AlertDialog(onDismissRequest = { locationDialog = false }, title = { Text("Share static location") },
-            text = { Column {
-                Text("Confirm coordinates before sharing. This is not live tracking.")
-                TextButton(enabled = !locating, onClick = {
-                    if (context.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-                        context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) useRecentLocation()
-                    else permission.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
-                }) { Text(if (locating) "Finding location…" else "Use current device location") }
-                if (locating) LinearProgressIndicator(Modifier.fillMaxWidth())
-                OutlinedTextField(lat, { lat = it }, label = { Text("Latitude") }, singleLine = true)
-                OutlinedTextField(lon, { lon = it }, label = { Text("Longitude") }, singleLine = true)
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            } }, confirmButton = { TextButton(enabled = point != null && enabled && !locating, onClick = {
-                if (permitted()) onLocation(point); locationDialog = false
-            }) { Text("Attach location") } }, dismissButton = { TextButton(onClick = { locationDialog = false }) { Text("Cancel") } })
+    val locationPickerVisible = locationPickerRequested && canShareLocation() && permitted()
+    LaunchedEffect(locationPickerRequested, locationPickerVisible) {
+        if (locationPickerRequested && !locationPickerVisible) locationPickerRequested = false
+    }
+    if (locationPickerVisible) {
+        val dismiss = { locationPickerRequested = false }
+        DraftAttachmentPreviewWindow(
+            title = stringResource(R.string.chat_location_title),
+            lightBars = !darkTheme,
+            onCancel = dismiss,
+        ) {
+            LocationSelectionScreen(darkTheme = darkTheme, onBack = dismiss) { point ->
+                if (locationPickerRequested && canShareLocation() && permitted() && onSendLocation(point)) dismiss()
+            }
+        }
     }
 }
 
@@ -829,34 +787,7 @@ private fun DraftImagePreviewDialog(
     }
 }
 
-@Suppress("MissingPermission", "DEPRECATION")
-private suspend fun awaitDeviceLocation(manager: LocationManager): Location? {
-    val providers = manager.getProviders(true).filter { it == LocationManager.GPS_PROVIDER || it == LocationManager.NETWORK_PROVIDER }
-    val recent = providers.mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }
-        .filter { (SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) in 0..30_000_000_000L }
-        .maxByOrNull { it.elapsedRealtimeNanos }
-    if (recent != null) return recent
-    return withTimeoutOrNull(15_000L) {
-        suspendCancellableCoroutine<Location?> { continuation ->
-            val listener = object : LocationListener {
-                override fun onLocationChanged(location: Location) {
-                    runCatching { manager.removeUpdates(this) }
-                    if (continuation.isActive) continuation.resume(location)
-                }
-                override fun onProviderEnabled(provider: String) = Unit
-                override fun onProviderDisabled(provider: String) = Unit
-                override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
-            }
-            var registered = false
-            continuation.invokeOnCancellation { runCatching { manager.removeUpdates(listener) } }
-            for (provider in providers) {
-                if (!continuation.isActive) break
-                if (runCatching { manager.requestLocationUpdates(provider, 0L, 0f, listener, Looper.getMainLooper()) }.isSuccess) registered = true
-            }
-            if (!registered && continuation.isActive) continuation.resume(null)
-        }
-    }
-}
+
 
 // Read a bounded preview from the selected content URI without changing the upload source.
 private fun readDraftThumbnail(context: Context, uri: android.net.Uri, limit: Int = 160): Bitmap? = runCatching {

@@ -1,3 +1,4 @@
+// Owns a conversation's history, drafts, message actions, and send operations.
 package com.example.sandesh.ui.chats
 
 import com.example.sandesh.model.Attachment
@@ -8,6 +9,7 @@ import com.example.sandesh.data.attachments.AttachmentDraftStatus
 
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
@@ -89,10 +91,21 @@ internal data class ComposerState(
     val replyPreview: ReplyPreview? = null,
     val editingMessageId: Int? = null,
     val attachments: List<AttachmentDraft> = emptyList(),
-    val location: SharedLocation? = null,
 ) {
     override fun toString(): String = "ComposerState(sending=$sending, uncertain=$uncertain)"
 }
+
+internal data class LocationSendState(
+    val sending: Boolean = false,
+    val unconfirmed: Boolean = false,
+    val error: String? = null,
+)
+
+private class LocationSendAttempt(
+    val clientMessageId: UUID,
+    val point: SharedLocation,
+    val state: LocationSendState = LocationSendState(),
+)
 
 internal class ChatViewModel(
     private val scopeOverride: CoroutineScope? = null,
@@ -118,6 +131,13 @@ internal class ChatViewModel(
     private var lastRevision: ContentRevision? = null
     private var sendGeneration = 0L
     private var sendJob: Job? = null
+    private var locationSendOwner: SessionRecord? = null
+    private var locationSendJob: Job? = null
+    private val locationSends = mutableStateMapOf<Int, LocationSendAttempt>()
+    val locationSendState: LocationSendState?
+        get() = selection?.takeIf { locationSendOwner === boundSession }?.let {
+            locationSends[it.conversationId]?.state
+        }
     private var mutationJob: Job? = null
     private var mutationGeneration = 0L
     private var editDraftBackup: ComposerState? = null
@@ -147,7 +167,7 @@ internal class ChatViewModel(
     fun addAttachment(expectedSession: SessionRecord, conversationId: Int, item: AttachmentDraft) {
         if (boundSession !== expectedSession || selection?.conversationId != conversationId ||
             history.restricted || composer.sending || composer.uncertain || composer.editingMessageId != null ||
-            composer.location != null || composer.attachments.any { it.key == item.key }) return
+            composer.attachments.any { it.key == item.key }) return
         updateComposer(composer.copy(attachments = composer.attachments + item, operationId = null, error = null))
     }
 
@@ -156,10 +176,100 @@ internal class ChatViewModel(
             attachments = composer.attachments.filterNot { it.key == key }, operationId = null, error = null))
     }
 
-    fun setLocation(location: SharedLocation?) {
-        if (selection == null || history.restricted || composer.sending || composer.uncertain ||
-            composer.editingMessageId != null || composer.attachments.isNotEmpty() || location?.isValid() == false) return
-        updateComposer(composer.copy(location = location, operationId = null, error = null))
+    fun sendDirectLocation(
+        session: SessionRecord,
+        selected: ChatSelection,
+        point: SharedLocation,
+        mediaGateway: MediaSendGateway,
+        authorized: () -> Boolean,
+    ): Boolean {
+        if (!point.isValid() || locationSends[selected.conversationId] != null) return false
+        return startLocationSend(session, selected, LocationSendAttempt(UUID.randomUUID(), point), mediaGateway, authorized)
+    }
+
+    fun retryDirectLocation(
+        session: SessionRecord,
+        selected: ChatSelection,
+        mediaGateway: MediaSendGateway,
+        authorized: () -> Boolean,
+    ) {
+        val pending = locationSends[selected.conversationId] ?: return
+        startLocationSend(session, selected, pending, mediaGateway, authorized)
+    }
+
+    fun dismissDirectLocation(session: SessionRecord, selected: ChatSelection) {
+        if (selection !== selected || boundSession !== session || locationSendOwner !== session) return
+        val pending = locationSends[selected.conversationId] ?: return
+        if (!pending.state.sending) locationSends.remove(selected.conversationId)
+    }
+
+    private fun startLocationSend(
+        session: SessionRecord,
+        selected: ChatSelection,
+        pending: LocationSendAttempt,
+        mediaGateway: MediaSendGateway,
+        authorized: () -> Boolean,
+    ): Boolean {
+        fun canDispatch() =
+            boundSession === session && locationSendOwner === session && selection === selected &&
+                selected.conversationId > 0 && pending.point.isValid() &&
+                (!selected.isLocked || privateAuthorized) && !history.restricted && !history.fromCache &&
+                history.loadedPage > 0 && previousConnectionState == SessionSignalRConnectionState.Connected &&
+                !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
+                composer.attachments.isEmpty() && authorized()
+
+        val id = selected.conversationId
+        if (locationSendJob != null || pending.state.sending || !canDispatch()) return false
+
+        // The immutable payload and client ID belong to this operation, independently of the composer.
+        val attempt = LocationSendAttempt(pending.clientMessageId, pending.point, pending.state.copy(sending = true))
+        locationSends[id] = attempt
+        fun ownsAttempt() = boundSession === session && locationSendOwner === session && selection === selected &&
+            locationSends[id] === attempt
+        fun finish(state: LocationSendState) {
+            if (!ownsAttempt()) return
+            locationSendJob = null
+            locationSends[id] = LocationSendAttempt(attempt.clientMessageId, attempt.point, state)
+        }
+
+        val job = requestScope.launch(start = CoroutineStart.LAZY) {
+            if (!ownsAttempt()) return@launch
+            if (!canDispatch()) {
+                finish(LocationSendState(unconfirmed = pending.state.unconfirmed))
+                return@launch
+            }
+            val result = try {
+                mediaGateway.send(session, id, "", attempt.clientMessageId, null, emptyList(), attempt.point)
+            } catch (cancelled: CancellationException) {
+                finish(LocationSendState(unconfirmed = true))
+                throw cancelled
+            } catch (_: Exception) {
+                MessageSendResult.Unconfirmed("Location send not confirmed.")
+            }
+            if (!ownsAttempt()) return@launch
+            when (result) {
+                MessageSendResult.Accepted -> {
+                    locationSendJob = null
+                    locationSends.remove(id)
+                    refreshHistory()
+                }
+                MessageSendResult.Restricted -> {
+                    // Close the chat immediately. Existing privacy invalidation owns draft cleanup.
+                    locationSends.remove(id)
+                    locationSendJob = null
+                    closeConversation()
+                }
+                is MessageSendResult.Unconfirmed -> finish(LocationSendState(unconfirmed = true))
+                is MessageSendResult.InvalidRequest -> finish(
+                    LocationSendState(unconfirmed = pending.state.unconfirmed, error = result.message)
+                )
+                MessageSendResult.Disconnected, MessageSendResult.PendingAttachmentsUnavailable ->
+                    finish(LocationSendState(unconfirmed = pending.state.unconfirmed))
+            }
+        }
+        locationSendJob = job
+        if (!job.start()) finish(LocationSendState(unconfirmed = pending.state.unconfirmed))
+        return true
     }
 
     // Discard is explicit: the UI warns that an uncertain message may already exist on the server.
@@ -227,6 +337,7 @@ internal class ChatViewModel(
 
     fun submitComposer(sendGateway: MessageSendGateway, mutationGateway: MessageMutationGateway,
                        mediaGateway: MediaSendGateway? = null, transferGateway: AttachmentTransferGateway? = null) {
+        if (locationSendState?.sending == true) return
         if (composer.editingMessageId != null) saveEdit(mutationGateway)
         else sendMessage(sendGateway, mediaGateway, transferGateway)
     }
@@ -235,13 +346,13 @@ internal class ChatViewModel(
                     transferGateway: AttachmentTransferGateway? = null) {
         val selected = selection ?: return
         val session = boundSession ?: return
-        if (composer.sending || history.restricted || history.loadedPage == 0 || (selected.isLocked && !privateAuthorized) ||
+        if (locationSendState?.sending == true || composer.sending || history.restricted || history.loadedPage == 0 ||
+            (selected.isLocked && !privateAuthorized) ||
             previousConnectionState != SessionSignalRConnectionState.Connected) return
         val text = composer.text.trim()
         val attachments = composer.attachments
-        val location = composer.location
-        val media = attachments.isNotEmpty() || location != null
-        if ((text.isEmpty() && !media) || text.length > 5000 || (media && mediaGateway == null) ||
+        val hasAttachments = attachments.isNotEmpty()
+        if ((text.isEmpty() && !hasAttachments) || text.length > 5000 || (hasAttachments && mediaGateway == null) ||
             (attachments.any { it.uploaded == null } && transferGateway == null)) return
         val operationId = composer.operationId ?: UUID.randomUUID()
         val replyId = composer.replyToMessageId
@@ -250,7 +361,7 @@ internal class ChatViewModel(
         val wasUncertain = composer.uncertain
         updateComposer(ComposerState(
             text = text, sending = true, uncertain = wasUncertain, operationId = operationId,
-            replyToMessageId = replyId, replyPreview = replyPreview, attachments = attachments, location = location,
+            replyToMessageId = replyId, replyPreview = replyPreview, attachments = attachments,
         ))
         // LAZY avoids assigning an already-completed job over a newer job in synchronous test gateways.
         val job = requestScope.launch(start = CoroutineStart.LAZY) {
@@ -307,9 +418,9 @@ internal class ChatViewModel(
                 }
             }
             val result = try {
-                if (media) mediaGateway!!.send(
+                if (hasAttachments) mediaGateway!!.send(
                     session, selected.conversationId, text, operationId, replyId,
-                    uploadedDrafts.mapNotNull { it.uploaded?.id }, location
+                    uploadedDrafts.mapNotNull { it.uploaded?.id }, location = null
                 ) else sendGateway.send(session, selected.conversationId, text, operationId, replyId)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -458,6 +569,22 @@ internal class ChatViewModel(
         sendJob = null
     }
 
+    private fun stopLocationSend(keepPending: Boolean) {
+        selection?.conversationId?.let { id ->
+            val attempt = locationSends[id]
+            if (!keepPending) locationSends.remove(id)
+            else if (attempt?.state?.sending == true) {
+                // An invocation may already have reached SignalR. Retain its ID for an explicit retry.
+                locationSends[id] = LocationSendAttempt(
+                    attempt.clientMessageId, attempt.point, LocationSendState(unconfirmed = true),
+                )
+            }
+        }
+        val job = locationSendJob
+        locationSendJob = null
+        job?.cancel()
+    }
+
     private fun stopMutation() {
         mutationGeneration++
         mutationJob?.cancel()
@@ -475,6 +602,7 @@ internal class ChatViewModel(
             // Conservative: a lock/clear/delete event may invalidate currently visible data.
             closeConversation()
             drafts.clear()
+            locationSends.clear()
         } else if (previous.version != revision.version) {
             refreshHistory()
         }
@@ -488,6 +616,11 @@ internal class ChatViewModel(
     }
 
     fun bindSession(session: SessionRecord) {
+        if (locationSendOwner !== session) {
+            stopLocationSend(keepPending = false)
+            locationSends.clear()
+            locationSendOwner = session
+        }
         if (boundUserId != null &&
             (boundUserId != session.userId || boundToken != session.token)
         ) {
@@ -517,6 +650,7 @@ internal class ChatViewModel(
 
         bindSession(session)
         stopSend()
+        stopLocationSend(keepPending = selection?.isLocked == false)
         stopMutation()
         requestJob?.cancel()
         requestJob = null
@@ -529,7 +663,10 @@ internal class ChatViewModel(
         selection = next
         privateAuthorized = privacyAuthorized && next.isLocked
         composer = if (next.isLocked) ComposerState() else drafts[next.conversationId] ?: ComposerState()
-        if (next.isLocked) drafts.remove(next.conversationId)
+        if (next.isLocked) {
+            drafts.remove(next.conversationId)
+            locationSends.remove(next.conversationId)
+        }
         history = if (next.isLocked && !privateAuthorized) {
             ChatHistoryState(restricted = true)
         } else {
@@ -540,6 +677,7 @@ internal class ChatViewModel(
 
     fun closeConversation() {
         stopSend()
+        stopLocationSend(keepPending = selection?.isLocked == false)
         stopMutation()
         locallyDeletedForMe.clear()
         locallyDeletedForEveryone.clear()
@@ -561,6 +699,8 @@ internal class ChatViewModel(
         boundUserId = null
         boundToken = null
         drafts.clear()
+        locationSends.clear()
+        locationSendOwner = null
         lastRevision = null
         previousConnectionState = SessionSignalRConnectionState.Disconnected
     }
@@ -585,6 +725,9 @@ internal class ChatViewModel(
         if (state != SessionSignalRConnectionState.Connected && selection?.isLocked == true) {
             closeConversation()
             return
+        }
+        if (state != SessionSignalRConnectionState.Connected && locationSendJob != null) {
+            stopLocationSend(keepPending = true)
         }
         if (state != SessionSignalRConnectionState.Connected && history.loadedPage > 0) {
             history = history.copy(loadedPage = 0, hasMore = false, fromCache = true, failedPage = 1)
@@ -669,6 +812,7 @@ internal class ChatViewModel(
                     )
                     MessageHistoryResult.Restricted -> {
                         stopSend()
+                        stopLocationSend(keepPending = false)
                         updateComposer(ComposerState())
                         ChatHistoryState(error = "This conversation requires privacy access that is not available.", restricted = true)
                     }

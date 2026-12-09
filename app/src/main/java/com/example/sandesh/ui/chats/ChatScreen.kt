@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -98,10 +99,12 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +123,7 @@ import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.MessageReceipt
 import com.example.sandesh.model.ReceiptLevel
 import com.example.sandesh.model.receiptLevel
+import com.example.sandesh.ui.maps.LocationMapSnapshots
 import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsMint
@@ -163,6 +167,7 @@ internal fun ChatScreen(
     setBlocked: suspend (Boolean) -> BlockResult<Boolean>,
     history: ChatHistoryState,
     composer: ComposerState,
+    locationSend: LocationSendState?,
     actions: MessageActionState,
     participantActivity: ParticipantActivity,
     receipts: Map<Int, MessageReceipt>,
@@ -184,9 +189,13 @@ internal fun ChatScreen(
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
     mediaAuthorized: () -> Boolean,
+    locationSnapshotsForeground: Boolean,
+    locationMessageAuthorized: (ChatMessage) -> Boolean,
     onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
-    onLocation: (com.example.sandesh.model.SharedLocation?) -> Unit,
+    onSendLocation: (com.example.sandesh.model.SharedLocation) -> Boolean,
+    onRetryLocation: () -> Unit,
+    onDismissLocation: () -> Unit,
     privacyAuthorized: Boolean = false,
     contactAlias: String? = null,
     onSaveContactAlias: (String) -> Boolean = { false },
@@ -201,6 +210,13 @@ internal fun ChatScreen(
     val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
     var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    // Protected chats never request third-party tiles for their message coordinates.
+    val locationSnapshots = remember(session, selection.conversationId, selection.isLocked, history.restricted) {
+        if (selection.isLocked || history.restricted) null else LocationMapSnapshots()
+    }
+    DisposableEffect(locationSnapshots) {
+        onDispose { locationSnapshots?.close() }
+    }
     val coroutineScope = rememberCoroutineScope()
     val canChangeBlock = canShowContactInfo && connected && !history.fromCache &&
             blockControl.blocked != null && !blockControl.busy && !composer.sending && !mediaBusy && !actions.busy
@@ -463,16 +479,30 @@ internal fun ChatScreen(
                         if (canChangeBlock) blockControl.pending = false
                     })
                 } else Column(Modifier.background(messageAreaColor)) {
+                    locationSend?.let { state ->
+                        val canRetryLocation = connected && !history.fromCache && history.loadedPage > 0 &&
+                            !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
+                            composer.attachments.isEmpty() && !mediaBusy && !conversationActionBusy
+                        LocationSendFeedback(
+                            state = state,
+                            canRetry = canRetryLocation,
+                            onRetry = { if (!mediaBusy) onRetryLocation() },
+                            onDismiss = onDismissLocation,
+                        )
+                    }
                     key(session, selection.conversationId) {
                         MediaComposerTools(session, selection.conversationId, composer,
                             enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
                             busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
-                            onAttachment = onAttachment, onRemove = onRemoveAttachment, onLocation = onLocation,
+                            onAttachment = onAttachment, onRemove = onRemoveAttachment,
+                            locationSendPending = locationSend != null, onSendLocation = onSendLocation,
                             recipientName = displayName, darkTheme = darkTheme,
                         ) { mediaActions, draftControls, attachmentPreview ->
                             MessageComposer(
                                 state = composer,
-                                canSend = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && !mediaBusy && (composer.text.isNotBlank() || composer.attachments.isNotEmpty() || composer.location != null),
+                                canSend = connected && !history.fromCache && history.loadedPage > 0 &&
+                                    !composer.sending && locationSend?.sending != true && !mediaBusy &&
+                                    (composer.text.isNotBlank() || composer.attachments.isNotEmpty()),
                                 connected = connected,
                                 darkTheme = darkTheme,
                                 mediaActions = mediaActions,
@@ -671,6 +701,14 @@ internal fun ChatScreen(
                             if (date != previousDate) {
                                 DateSeparator(date, darkTheme)
                             }
+                            val requestLocationSnapshot = if (locationSnapshots != null && locationSnapshotsForeground &&
+                                connected && !history.fromCache && message.location != null && !message.isDeletedForEveryone
+                            ) {
+                                val visible by remember(listState, message.id) {
+                                    derivedStateOf { listState.layoutInfo.visibleItemsInfo.any { it.key == message.id } }
+                                }
+                                visible
+                            } else false
                             MessageBubble(
                                 message = message,
                                 highlighted = highlightedMessageId == message.id,
@@ -681,6 +719,9 @@ internal fun ChatScreen(
                                 imagePreviewWidth = imagePreviewWidth,
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
+                                locationSnapshots = locationSnapshots,
+                                requestLocationSnapshot = requestLocationSnapshot,
+                                locationAuthorized = { locationMessageAuthorized(message) },
                                 onReplyClick = message.replyToMessageId?.let { replyId ->
                                     ({ jumpToMessage(replyId) })
                                 },
@@ -821,6 +862,9 @@ private fun MessageBubble(
     session: SessionRecord,
     connected: Boolean,
     mediaAuthorized: () -> Boolean,
+    locationSnapshots: LocationMapSnapshots?,
+    requestLocationSnapshot: Boolean,
+    locationAuthorized: () -> Boolean,
 ) {
     val scheme = MaterialTheme.colorScheme
     val bubbleColor = when {
@@ -909,6 +953,8 @@ private fun MessageBubble(
                     message, session, connected, mediaAuthorized,
                     inlineCardColor = insetColor, darkTheme = darkTheme, onMessageLongClick = onLongClick,
                     imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth,
+                    locationSnapshots = locationSnapshots, requestLocationSnapshot = requestLocationSnapshot,
+                    locationAuthorized = locationAuthorized,
                 )
                 if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
@@ -986,6 +1032,41 @@ private fun ReceiptIndicator(level: ReceiptLevel, onImage: Boolean) {
 }
 
 private val ComposerActionSize = 48.dp
+
+@Composable
+private fun LocationSendFeedback(
+    state: LocationSendState,
+    canRetry: Boolean,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val message = when {
+        state.sending -> stringResource(R.string.chat_location_sending)
+        state.unconfirmed -> stringResource(R.string.chat_location_send_unconfirmed)
+        else -> state.error ?: stringResource(R.string.chat_location_send_failed)
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Row(
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text(message, style = MaterialTheme.typography.bodySmall,
+                color = if (state.sending) scheme.onSurfaceVariant else scheme.error)
+        }
+        if (!state.sending) {
+            if (state.unconfirmed && state.error != null) {
+                Text(state.error, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(enabled = canRetry, onClick = onRetry) { Text(stringResource(R.string.chat_retry)) }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.chat_location_send_dismiss)) }
+            }
+        }
+    }
+}
 
 @Composable
 private fun MessageComposer(

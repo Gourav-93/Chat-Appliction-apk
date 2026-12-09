@@ -1,8 +1,6 @@
 // Renders chat attachments and locations, including full-screen image viewing and file export.
 package com.example.sandesh.ui.chats
 
-import android.content.Intent
-import android.net.Uri
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.text.format.Formatter
@@ -59,6 +57,8 @@ import com.example.sandesh.data.attachments.AttachmentClient
 import com.example.sandesh.data.attachments.AttachmentFailure
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.Attachment
+import com.example.sandesh.ui.maps.LocationMapSnapshots
+import com.example.sandesh.ui.maps.LocationMessageCard
 import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsTeal
@@ -83,19 +83,21 @@ internal fun MediaMessageContent(
     onMessageLongClick: (() -> Unit)? = null,
     imageMetadata: (@Composable (Boolean) -> Unit)? = null,
     imagePreviewWidth: Dp = Dp.Infinity,
+    locationSnapshots: LocationMapSnapshots? = null,
+    requestLocationSnapshot: Boolean = false,
+    locationAuthorized: () -> Boolean = { false },
 ) {
     if (message.isDeletedForEveryone) return
-    val context = LocalContext.current
     message.location?.let { point ->
-        InlineMediaCard(inlineCardColor) {
-            Text("Shared location", style = MaterialTheme.typography.titleSmall)
-            Text("${point.latitude}, ${point.longitude}", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = {
-                val uri = Uri.parse("geo:${point.latitude},${point.longitude}?q=${point.latitude},${point.longitude}")
-                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                    .onFailure { android.widget.Toast.makeText(context, "No Maps app available", android.widget.Toast.LENGTH_SHORT).show() }
-            }) { Text("Open in Maps") }
-        }
+        LocationMessageCard(
+            point = point,
+            darkTheme = darkTheme,
+            cardColor = inlineCardColor,
+            snapshots = locationSnapshots,
+            requestSnapshot = requestLocationSnapshot,
+            authorized = locationAuthorized,
+            onMessageLongClick = onMessageLongClick,
+        )
     }
     val images = message.attachments.filter { it.isImage && it.isAvailable != false }
     val viewerAllowed = connected && authorized()
@@ -148,22 +150,6 @@ internal fun MediaMessageContent(
     }
     LaunchedEffect(selectedImage, index) {
         if (selectedImage != null && index < 0 && activeImage == selectedImage) activeImage = null
-    }
-}
-@Composable
-private fun InlineMediaCard(color: Color?, content: @Composable () -> Unit) {
-    // Only message bubbles supply a card color. Contact Details uses the existing layout.
-    if (color == null) {
-        content()
-        return
-    }
-    Surface(shape = RoundedCornerShape(10.dp), color = color, contentColor = LocalContentColor.current) {
-        Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            content()
-        }
     }
 }
 

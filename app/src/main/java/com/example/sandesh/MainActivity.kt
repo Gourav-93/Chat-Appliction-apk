@@ -235,7 +235,11 @@ class MainActivity : ComponentActivity() {
         val appInfo = packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
         val origin = appInfo.metaData?.getString("com.example.sandesh.SEND_OTP_ORIGIN")?.trim()?.trimEnd('/') ?: return null
         val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                origin == "http://localhost:5261"
+               origin == "http://localhost:5261"
+
+
+
+
         if (!allowDevelopmentOtp && !com.example.sandesh.data.auth.isProductionOrigin(origin)) return null
         val factory = viewModelFactory {
             initializer {
@@ -634,6 +638,14 @@ private fun AuthenticationContent(
                         typingAllowed = blockControl.canCompose,
                         privacyAuthorized = privateAuthorized,
                     )
+                    val locationSensitiveRevision = contentRevision.sensitiveVersion
+                    val authorizeLocationSend = {
+                        latestForeground && blockControl.canCompose && chat.selection === selectedChat &&
+                            !chatActionBusy && !privacy.busy &&
+                            sendOtp.contentRevision.value.sensitiveVersion == locationSensitiveRevision &&
+                            (!selectedChat.isLocked || privacy.grant?.valid() == true) &&
+                            sendOtp.canUseMedia(state.session)
+                    }
                     val chatPane: @Composable (Modifier) -> Unit = { paneModifier ->
                         ChatScreen(
                         contentPadding = padding,
@@ -659,6 +671,7 @@ private fun AuthenticationContent(
                         }) else null,
                         history = chat.history,
                         composer = chat.composer,
+                        locationSend = chat.locationSendState,
                         actions = chat.actions,
                         participantActivity = participantActivity,
                         receipts = activity.receipts,
@@ -670,9 +683,27 @@ private fun AuthenticationContent(
                             }
                         },
                         mediaAuthorized = { sendOtp.canUseMedia(state.session) && chat.selection == selectedChat && !chat.history.restricted && (!selectedChat.isLocked || privateAuthorized) },
+                        locationSnapshotsForeground = foreground,
+                        locationMessageAuthorized = { message ->
+                            val owner = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                            owner != null && owner.session === state.session &&
+                                System.currentTimeMillis() < owner.session.expiresAtMillis &&
+                                SystemClock.elapsedRealtime() < owner.elapsedDeadline &&
+                                chat.selection === selectedChat && !chat.history.restricted &&
+                                sendOtp.contentRevision.value.sensitiveVersion == locationSensitiveRevision &&
+                                (!selectedChat.isLocked || (latestForeground && privacy.grant?.valid() == true)) &&
+                                message.conversationId == selectedChat.conversationId &&
+                                chat.history.messages.any { it.id == message.id && !it.isDeletedForEveryone && it.location == message.location }
+                        },
                         onAttachment = { if (blockControl.canCompose) chat.addAttachment(state.session, selectedChat.conversationId, it) },
                         onRemoveAttachment = chat::removeAttachment,
-                        onLocation = { if (blockControl.canCompose) chat.setLocation(it) },
+                        onSendLocation = { point ->
+                            chat.sendDirectLocation(state.session, selectedChat, point, mediaGateway, authorizeLocationSend)
+                        },
+                        onRetryLocation = {
+                            chat.retryDirectLocation(state.session, selectedChat, mediaGateway, authorizeLocationSend)
+                        },
+                        onDismissLocation = { chat.dismissDirectLocation(state.session, selectedChat) },
                         onDiscardDraft = chat::discardDraft,
                         onSelectMessage = chat::selectMessage,
                         onDismissActions = chat::dismissMessageActions,
