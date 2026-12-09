@@ -1,3 +1,4 @@
+// Handles chat privacy prompts, PIN verification, and Secret Code settings.
 package com.example.sandesh.ui.chats
 
 import androidx.compose.foundation.layout.*
@@ -29,9 +30,26 @@ internal class PrivacyUiState {
     var prompt by mutableStateOf<PrivacyPrompt?>(null)
     var showSettings by mutableStateOf(false)
     var busy by mutableStateOf(false)
-    var notice by mutableStateOf<String?>(null)
+    private data class Notice(val message: String, val isSuccess: Boolean)
+
+    private var currentNotice by mutableStateOf<Notice?>(null)
+    var notice: String?
+        get() = currentNotice?.message
+        set(value) { currentNotice = value?.let { Notice(it, isSuccess = false) } }
+
     var reload by mutableIntStateOf(0)
     fun ask(operation: PrivacyOperation, id: Int? = null) { prompt = PrivacyPrompt(operation, id) }
+
+    fun updateSuccessNotice(operation: PrivacyOperation) {
+        when (operation) {
+            PrivacyOperation.Unlock -> notice = null
+            PrivacyOperation.Lock,
+            PrivacyOperation.Remove -> {
+                if (currentNotice?.isSuccess == true) currentNotice = null
+            }
+            else -> currentNotice = Notice("${operation.title}: updated.", isSuccess = true)
+        }
+    }
 }
 
 @Composable
@@ -131,7 +149,7 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                             }
                             if (op != PrivacyOperation.Unlock && op != PrivacyOperation.Setup) { onExit(); sendOtp.invalidatePrivacyContents(session) }
                             state.prompt = null
-                            state.notice = if (op == PrivacyOperation.Unlock) null else "${op.title}: updated."
+                            state.updateSuccessNotice(op)
                             state.reload++
                         } catch (cancel: CancellationException) { throw cancel }
                         catch (failure: PrivacyFailure) {

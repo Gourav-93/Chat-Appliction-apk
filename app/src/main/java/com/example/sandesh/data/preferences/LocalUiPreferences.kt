@@ -1,3 +1,4 @@
+// Stores local display preferences and per-account contact names.
 package com.example.sandesh.data.preferences
 
 import android.content.Context
@@ -14,7 +15,7 @@ import java.util.Locale
 /** Device-local display preferences, not authentication or conversation data. */
 internal class LocalUiPreferences(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("sandesh-ui", Context.MODE_PRIVATE)
-    fun darkTheme(): Boolean = prefs.getBoolean("dark-theme", true)
+    fun darkTheme(): Boolean = prefs.getBoolean("dark-theme", false)
     fun saveDarkTheme(dark: Boolean) { prefs.edit().putBoolean("dark-theme", dark).apply() }
 }
 

@@ -1,4 +1,4 @@
-// Presents conversation actions and their confirmation dialogs.
+// Defines conversation action labels and presents their menus and confirmation dialogs.
 package com.example.sandesh.ui.chats
 
 import androidx.compose.foundation.layout.Box
@@ -45,13 +45,13 @@ internal val ConversationAction.label: String
         ConversationAction.DeleteForMe -> "Delete chat for me"
     }
 
-internal val ConversationAction.successMessage: String
+internal val ConversationAction.successMessage: String?
     get() = when (this) {
-        ConversationAction.Archive -> "Chat archived."
-        ConversationAction.Unarchive -> "Chat unarchived."
-        ConversationAction.ClearMessages -> "Messages cleared for you."
-        ConversationAction.ClearMedia -> "Media cleared for you."
-        ConversationAction.DeleteForMe -> "Chat deleted for you."
+        ConversationAction.Archive,
+        ConversationAction.Unarchive,
+        ConversationAction.ClearMessages,
+        ConversationAction.ClearMedia,
+        ConversationAction.DeleteForMe -> null
     }
 
 @Composable

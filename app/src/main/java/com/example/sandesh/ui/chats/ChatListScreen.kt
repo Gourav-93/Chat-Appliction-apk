@@ -1,4 +1,4 @@
-// Displays Chats and Archived with session-scoped lists, search, pagination, and archive actions.
+// Displays chat lists, folder navigation, search, and responsive conversation action menus.
 package com.example.sandesh.ui.chats
 
 import android.os.Build
@@ -16,10 +16,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,6 +37,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -55,9 +59,15 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.auth.SessionSignalRConnectionState
@@ -89,6 +99,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import org.json.JSONObject
 import java.text.DateFormat
 import java.text.SimpleDateFormat
@@ -774,17 +785,21 @@ internal fun ChatListScreen(
             .firstOrNull { it.conversationId == id && section.accepts(it.isLocked, it.isArchived) }
     }
 
+    var menuPaneBounds by remember { mutableStateOf(IntRect.Zero) }
+    val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
+
     @Composable
     fun ChatActionsMenu(conversation: ConversationSummary, contactName: String) {
-        DropdownMenu(
-            expanded = actionMenuId == conversation.conversationId && !interactionBusy && !fromCache,
-            containerColor = if (archivedSection) MaterialTheme.colorScheme.surface else MenuDefaults.containerColor,
-            onDismissRequest = { actionMenuId = null },
-        ) {
+        val expanded = actionMenuId == conversation.conversationId && !interactionBusy && !fromCache
+        val onDismiss = { actionMenuId = null }
+        val content: @Composable ColumnScope.() -> Unit = {
             val settings = privacy?.settings
             if (settings != null) {
-                DropdownMenuItem(
-                    text = { Text(if (conversation.isLocked) "Remove chat lock" else "Lock chat") },
+                ChatActionMenuItem(
+                    label = if (conversation.isLocked) "Remove chat lock" else "Lock chat",
+                    glyph = if (conversation.isLocked) ChatsGlyph.Unlock else ChatsGlyph.Lock,
+                    styled = !archivedSection,
+                    accent = accent,
                     onClick = {
                         actionMenuId = null
                         val current = actionableConversation(conversation.conversationId)
@@ -803,11 +818,25 @@ internal fun ChatListScreen(
             ConversationAction.entries.filter {
                 it.allowedFor(conversation) && (!archivedSection || it != ConversationAction.Unarchive)
             }.forEach { action ->
-                DropdownMenuItem(
-                    text = {
-                        Text(action.label, color = if (action == ConversationAction.DeleteForMe)
-                            MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface)
+                val destructive = action == ConversationAction.DeleteForMe
+                if (!archivedSection && destructive) {
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
+                ChatActionMenuItem(
+                    label = action.label,
+                    glyph = when (action) {
+                        ConversationAction.Archive -> ChatsGlyph.Archive
+                        ConversationAction.Unarchive -> ChatsGlyph.Unarchive
+                        ConversationAction.ClearMessages -> ChatsGlyph.ClearMessages
+                        ConversationAction.ClearMedia -> ChatsGlyph.ClearMedia
+                        ConversationAction.DeleteForMe -> ChatsGlyph.Delete
                     },
+                    styled = !archivedSection,
+                    accent = accent,
+                    destructive = destructive,
                     onClick = {
                         actionMenuId = null
                         val current = actionableConversation(conversation.conversationId)
@@ -818,6 +847,16 @@ internal fun ChatListScreen(
                     },
                 )
             }
+        }
+        if (archivedSection) {
+            DropdownMenu(
+                expanded = expanded,
+                containerColor = MaterialTheme.colorScheme.surface,
+                onDismissRequest = onDismiss,
+                content = content,
+            )
+        } else if (expanded) {
+            ConversationActionPopup(menuPaneBounds, darkTheme, onDismiss, content)
         }
     }
 
@@ -873,7 +912,6 @@ internal fun ChatListScreen(
     val visibleFailure = failure ?: if (appendPaused && hasMore) {
         ChatsLoadError(stringResource(R.string.chats_paging_no_progress), ChatsLoad.Append)
     } else null
-    val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
     val connectionStatus = when {
         section != ConversationSection.Normal || !ownsSection() || visibleFailure != null -> null
         fromCache && connected -> R.string.chats_connection_syncing
@@ -903,7 +941,15 @@ internal fun ChatListScreen(
 
             Column(
                 Modifier.padding(contentPadding).consumeWindowInsets(contentPadding).imePadding()
-                    .widthIn(max = 640.dp).fillMaxSize(),
+                    .widthIn(max = 640.dp).fillMaxSize()
+                    .onGloballyPositioned { coordinates ->
+                        // The pane has already consumed the scaffold and keyboard insets.
+                        val bounds = coordinates.boundsInWindow()
+                        menuPaneBounds = IntRect(
+                            bounds.left.roundToInt(), bounds.top.roundToInt(),
+                            bounds.right.roundToInt(), bounds.bottom.roundToInt(),
+                        )
+                    },
             ) {
                 if (selectedArchive != null && selectedArchiveName != null) {
                     ArchivedChatsHeader(
@@ -994,7 +1040,12 @@ internal fun ChatListScreen(
                             dashboardState.archiveAvailability.hasChats(liveRevision)
                         ) {
                             item("archive_entry") {
-                                ArchivedChatsEntry(accent, enabled = !interactionBusy) {
+                                ChatsFolderEntry(
+                                    label = stringResource(R.string.chats_archived),
+                                    glyph = ChatsGlyph.Archive,
+                                    accent = accent,
+                                    enabled = !interactionBusy,
+                                ) {
                                     if (ownsSection()) {
                                         actionNotice = null
                                         publicSection = ConversationSection.Archived
@@ -1002,27 +1053,30 @@ internal fun ChatListScreen(
                                 }
                             }
                         }
-                        if (section != ConversationSection.Normal ||
-                            (settings?.hasLockedChats == true && !settings.hideLockedChats)
-                        ) {
+                        if (section == ConversationSection.Normal) {
+                            if (settings?.hasLockedChats == true && !settings.hideLockedChats) {
+                                item("sections") {
+                                    ChatsFolderEntry(
+                                        label = stringResource(R.string.chats_locked),
+                                        glyph = ChatsGlyph.Lock,
+                                        accent = accent,
+                                        enabled = !interactionBusy,
+                                    ) {
+                                        if (ownsSection()) privacy?.ask(PrivacyOperation.Unlock)
+                                    }
+                                }
+                            }
+                        } else {
                             item("sections") {
                                 Column(Modifier.padding(horizontal = 16.dp)) {
-                                    if (section == ConversationSection.Normal) {
-                                        if (settings?.hasLockedChats == true && !settings.hideLockedChats) {
-                                            TextButton(enabled = !interactionBusy, onClick = {
-                                                if (ownsSection()) privacy?.ask(PrivacyOperation.Unlock)
-                                            }) { Text("Locked Chats") }
-                                        }
-                                    } else {
-                                        TextButton(enabled = !interactionBusy, onClick = ::returnToChats) {
-                                            Text("Back to chats")
-                                        }
-                                        if (section == ConversationSection.Locked) {
-                                            TextButton(onClick = onExitPrivacy) { Text("Lock now") }
-                                            TextButton(enabled = !interactionBusy,
-                                                onClick = { if (ownsSection()) privacy?.showSettings = true }) {
-                                                Text("Chat Lock settings")
-                                            }
+                                    TextButton(enabled = !interactionBusy, onClick = ::returnToChats) {
+                                        Text("Back to chats")
+                                    }
+                                    if (section == ConversationSection.Locked) {
+                                        TextButton(onClick = onExitPrivacy) { Text("Lock now") }
+                                        TextButton(enabled = !interactionBusy,
+                                            onClick = { if (ownsSection()) privacy?.showSettings = true }) {
+                                            Text("Chat Lock settings")
                                         }
                                     }
                                 }
@@ -1037,10 +1091,12 @@ internal fun ChatListScreen(
                     }
                     if (candidate != null && candidate.valid() && canVerifySecret()) {
                         item("secret_reveal") {
-                            TextButton(
-                                onClick = { revealLockedChats(candidate) },
-                                modifier = Modifier.padding(horizontal = 12.dp).heightIn(min = 48.dp),
-                            ) { Text("Locked Chats") }
+                            ChatsFolderEntry(
+                                label = stringResource(R.string.chats_locked),
+                                glyph = ChatsGlyph.Lock,
+                                accent = accent,
+                                enabled = true,
+                            ) { revealLockedChats(candidate) }
                         }
                     }
 
@@ -1048,13 +1104,6 @@ internal fun ChatListScreen(
                     if (searching) {
                         item("search_scope") { ChatsNotice(stringResource(R.string.chats_search_scope)) }
                     }
-                    if (!searchOpen && section == ConversationSection.Normal && pages.isNotEmpty() &&
-                        highlightedConversationId != null &&
-                        conversations.none { it.conversationId == highlightedConversationId }
-                    ) {
-                        item("highlight") { ChatsNotice(stringResource(R.string.chats_created_not_visible)) }
-                    }
-
                     if (pages.isEmpty() && activeLoad != null) {
                         item("initial_loading") { ChatsLoading(stringResource(R.string.chats_loading)) }
                     } else if ((!searchOpen || searching) && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
@@ -1185,6 +1234,100 @@ internal fun ChatListScreen(
 }
 
 @Composable
+private fun ConversationActionPopup(
+    pane: IntRect,
+    darkTheme: Boolean,
+    onDismissRequest: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    if (pane.width <= 0 || pane.height <= 0) return
+
+    val density = LocalDensity.current
+    val edge = with(density) { 10.dp.roundToPx() }.coerceAtMost(pane.width / 4)
+    val verticalGap = with(density) { 4.dp.roundToPx() }.coerceAtMost(pane.height / 4)
+    val maxWidth = with(density) { (pane.width - 2 * edge).toDp() }
+    val maxHeight = with(density) { (pane.height - 2 * verticalGap).toDp() }
+    val preferredWidth = 192.dp * density.fontScale.coerceIn(1f, 1.35f)
+    val positionProvider = remember(pane, edge, verticalGap) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val top = pane.top + verticalGap
+                val bottom = pane.bottom - verticalGap
+                val below = (anchorBounds.bottom + verticalGap).coerceIn(top, bottom)
+                val above = (anchorBounds.top - verticalGap).coerceIn(top, bottom)
+                val height = popupContentSize.height
+                val y = when {
+                    height <= bottom - below -> below
+                    height <= above - top -> above - height
+                    // In a short pane, overlap the row only as much as needed to keep the menu visible.
+                    bottom - below >= above - top -> bottom - height
+                    else -> top
+                }
+                return IntOffset(
+                    (pane.right - edge - popupContentSize.width).coerceAtLeast(pane.left + edge),
+                    y.coerceAtLeast(top),
+                )
+            }
+        }
+    }
+    Popup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = true),
+    ) {
+        val scheme = MaterialTheme.colorScheme
+        Surface(
+            modifier = Modifier.width(minOf(preferredWidth, maxWidth)).heightIn(max = maxHeight),
+            shape = RoundedCornerShape(12.dp),
+            color = if (darkTheme) ChatsCharcoal else Color.White,
+            contentColor = if (darkTheme) scheme.onSurface else ChatsCharcoal,
+            shadowElevation = 4.dp,
+        ) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                content = content,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatActionMenuItem(
+    label: String,
+    glyph: ChatsGlyph,
+    styled: Boolean,
+    accent: Color,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    if (!styled) {
+        DropdownMenuItem(
+            text = { Text(label, color = if (destructive) scheme.error else scheme.onSurface) },
+            onClick = onClick,
+        )
+        return
+    }
+
+    DropdownMenuItem(
+        text = { Text(label) },
+        onClick = onClick,
+        leadingIcon = {
+            CompositionLocalProvider(LocalContentColor provides if (destructive) scheme.error else accent) {
+                ChatsIcon(glyph)
+            }
+        },
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        colors = MenuDefaults.itemColors(textColor = if (destructive) scheme.error else LocalContentColor.current),
+    )
+}
+
+@Composable
 private fun ArchivedChatsHeader(
     title: String,
     accent: Color,
@@ -1210,7 +1353,13 @@ private fun ArchivedChatsHeader(
 }
 
 @Composable
-private fun ArchivedChatsEntry(accent: Color, enabled: Boolean, onClick: () -> Unit) {
+private fun ChatsFolderEntry(
+    label: String,
+    glyph: ChatsGlyph,
+    accent: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
     Row(
         modifier = Modifier.fillMaxWidth()
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
@@ -1219,8 +1368,8 @@ private fun ArchivedChatsEntry(accent: Color, enabled: Boolean, onClick: () -> U
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        CompositionLocalProvider(LocalContentColor provides accent) { ChatsIcon(ChatsGlyph.Archive) }
-        Text(stringResource(R.string.chats_archived), style = MaterialTheme.typography.titleMedium)
+        CompositionLocalProvider(LocalContentColor provides accent) { ChatsIcon(glyph) }
+        Text(label, style = MaterialTheme.typography.titleMedium)
     }
 }
 
@@ -1552,7 +1701,10 @@ private fun chatsTimestamp(raw: String?, window: ChatsDayWindow): String? {
     }
 }
 
-private enum class ChatsGlyph { Search, Back, Close, Compose, Archive, Unarchive, More }
+internal enum class ChatsGlyph {
+    Search, Back, Close, Compose, Archive, Unarchive, Lock, Unlock, ClearMessages, ClearMedia, Delete, More,
+    UserSearch, Chat,
+}
 
 @Composable
 private fun ChatsIconButton(glyph: ChatsGlyph, label: String, enabled: Boolean, onClick: () -> Unit) {
@@ -1566,7 +1718,7 @@ private fun ChatsIconButton(glyph: ChatsGlyph, label: String, enabled: Boolean, 
 }
 
 @Composable
-private fun ChatsIcon(glyph: ChatsGlyph) {
+internal fun ChatsIcon(glyph: ChatsGlyph) {
     val color = LocalContentColor.current
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     Canvas(Modifier.size(24.dp)) {
@@ -1602,6 +1754,81 @@ private fun ChatsIcon(glyph: ChatsGlyph) {
                 line(12f, 11f, 12f, 17f)
                 line(9f, 14f, 12f, tip)
                 line(15f, 14f, 12f, tip)
+            }
+            ChatsGlyph.Lock, ChatsGlyph.Unlock -> {
+                drawArc(
+                    color = color,
+                    startAngle = 180f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = Offset(7.5f * unit, 3f * unit),
+                    size = Size(9f * unit, 9f * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                line(7.5f, 7.5f, 7.5f, 10f)
+                if (glyph == ChatsGlyph.Lock) line(16.5f, 7.5f, 16.5f, 10f)
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(5f * unit, 10f * unit),
+                    size = Size(14f * unit, 11f * unit),
+                    cornerRadius = CornerRadius(2f * unit),
+                    style = Stroke(stroke),
+                )
+                drawCircle(color, 1.2f * unit, Offset(12f * unit, 15.5f * unit))
+            }
+            ChatsGlyph.ClearMessages -> {
+                line(4f, 4f, 20f, 4f)
+                line(20f, 4f, 20f, 16f)
+                line(20f, 16f, 8f, 16f)
+                line(8f, 16f, 4f, 20f)
+                line(4f, 20f, 4f, 4f)
+                line(9f, 7f, 15f, 13f)
+                line(15f, 7f, 9f, 13f)
+            }
+            ChatsGlyph.ClearMedia -> {
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(4f * unit, 4f * unit),
+                    size = Size(16f * unit, 16f * unit),
+                    cornerRadius = CornerRadius(2f * unit),
+                    style = Stroke(stroke),
+                )
+                drawCircle(color, 1.3f * unit, Offset(14.5f * unit, 8.5f * unit))
+                line(5f, 16f, 9f, 12f)
+                line(9f, 12f, 13f, 16f)
+                line(3f, 3f, 21f, 21f)
+            }
+            ChatsGlyph.Delete -> {
+                line(4f, 7f, 20f, 7f)
+                line(9f, 4f, 15f, 4f)
+                line(6f, 7f, 7f, 20f)
+                line(7f, 20f, 17f, 20f)
+                line(17f, 20f, 18f, 7f)
+                line(10f, 10f, 10f, 17f)
+                line(14f, 10f, 14f, 17f)
+            }
+            ChatsGlyph.UserSearch -> {
+                drawCircle(color, 3f * unit, Offset(8f * unit, 6f * unit), style = Stroke(stroke))
+                drawArc(
+                    color = color,
+                    startAngle = 180f,
+                    sweepAngle = 150f,
+                    useCenter = false,
+                    topLeft = Offset(2.5f * unit, 12f * unit),
+                    size = Size(11f * unit, 10f * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                drawCircle(color, 3.5f * unit, Offset(16.5f * unit, 15.5f * unit), style = Stroke(stroke))
+                line(19f, 18f, 22f, 21f)
+            }
+            ChatsGlyph.Chat -> {
+                line(4f, 5f, 20f, 5f)
+                line(20f, 5f, 20f, 17f)
+                line(20f, 17f, 9f, 17f)
+                line(9f, 17f, 4f, 21f)
+                line(4f, 21f, 4f, 5f)
+                line(8f, 10f, 16f, 10f)
+                line(8f, 13f, 13f, 13f)
             }
             ChatsGlyph.More -> {
                 for (index in 1..3) {
