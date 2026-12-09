@@ -15,7 +15,7 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = 1
-        versionName = "1.0"
+        versionName = "1.0.0-beta.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val invitationPreview = providers.gradleProperty("SANDESH_ENABLE_INVITATION_PREVIEW")
@@ -26,7 +26,11 @@ android {
 
     buildTypes {
         release {
-            manifestPlaceholders["sandeshBackendOrigin"] = providers.gradleProperty("SANDESH_BACKEND_ORIGIN").orElse("").get().trim().trimEnd('/')
+            manifestPlaceholders["sandeshBackendOrigin"] = providers.gradleProperty("SANDESH_BACKEND_ORIGIN")
+                .orElse("https://sandesh.plutosafe.in")
+                .get()
+                .trim()
+                .trimEnd('/')
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")

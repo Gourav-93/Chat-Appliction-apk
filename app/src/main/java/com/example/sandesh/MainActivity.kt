@@ -234,8 +234,17 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val appInfo = packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
         val origin = appInfo.metaData?.getString("com.example.sandesh.SEND_OTP_ORIGIN")?.trim()?.trimEnd('/') ?: return null
-        val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                origin == "http://localhost:5261"
+//      val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&  origin == "http://localhost:5261"
+        //
+        val isDebuggable =
+            (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+        val allowDevelopmentOtp =
+            isDebuggable && (
+                    origin == "http://localhost:5261" ||
+                            origin == "https://sandesh.plutosafe.in"
+                    )
+        //
         if (!allowDevelopmentOtp && !com.example.sandesh.data.auth.isProductionOrigin(origin)) return null
         val factory = viewModelFactory {
             initializer {
