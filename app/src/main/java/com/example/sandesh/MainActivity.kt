@@ -27,14 +27,23 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -63,6 +72,7 @@ import com.example.sandesh.ui.chats.ConversationActionRequest
 import com.example.sandesh.ui.chats.ConversationActionDialog
 import com.example.sandesh.ui.chats.PrivacyOperation
 import com.example.sandesh.ui.chats.successMessage
+import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.conversations.ConversationActionResult
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -72,29 +82,30 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.sandesh.data.messages.MessageHistoryResult
 import com.example.sandesh.data.messages.OfflineChatCache
 import com.example.sandesh.data.auth.SecureSessionStore
 import com.example.sandesh.model.ConversationSummary
-import com.example.sandesh.ui.auth.CardBackground
+import com.example.sandesh.ui.auth.LightAuthLayout
 import com.example.sandesh.ui.auth.LoginScreenLayout
 import com.example.sandesh.ui.auth.MobileNumberScreen
 import com.example.sandesh.ui.auth.OtpVerificationScreen
-import com.example.sandesh.ui.auth.RoyalBlue
-import com.example.sandesh.ui.auth.SecondaryText
 import com.example.sandesh.ui.auth.SendOtpClient
 import com.example.sandesh.ui.auth.SendOtpViewModel
 import com.example.sandesh.ui.auth.SendOtpViewModel.AuthenticationState
 import com.example.sandesh.ui.auth.SendOtpViewModel.Recovery
-import com.example.sandesh.ui.auth.SendOtpViewModel.Validation
-import com.example.sandesh.ui.auth.VerificationHeading
 import com.example.sandesh.ui.chats.ChatListScreen
+import com.example.sandesh.ui.chats.rememberChatsDashboardState
 import com.example.sandesh.ui.chats.BlockedUsersScreen
 import com.example.sandesh.ui.chats.rememberChatBlockControl
 import com.example.sandesh.ui.chats.ChatScreen
@@ -107,6 +118,9 @@ import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.ui.chats.NewChatScreen
 import com.example.sandesh.ui.chats.NewChatUiState
 import com.example.sandesh.ui.chats.NewChatViewModel
+import com.example.sandesh.ui.theme.ChatsCharcoal
+import com.example.sandesh.ui.theme.ChatsDarkAccent
+import com.example.sandesh.ui.theme.ChatsTeal
 import com.example.sandesh.ui.theme.SandeshTheme
 
 internal fun isExpandedChatLayout(widthDp: Int): Boolean = widthDp >= 840
@@ -124,29 +138,33 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val defaultSystemBars = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
-        enableEdgeToEdge(statusBarStyle = defaultSystemBars, navigationBarStyle = defaultSystemBars)
+        val darkSystemBars = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        // Older authentication navigation bars need a dark scrim when dark icons are unavailable.
+        val lightAuthSystemBars = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
+        val lightDashboardSystemBars = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        fun systemBarsFor(state: AuthenticationState?, darkTheme: Boolean): SystemBarStyle = when (state) {
+            is AuthenticationState.Authenticated -> if (darkTheme) darkSystemBars else lightDashboardSystemBars
+            AuthenticationState.LoggingOut -> if (darkTheme) darkSystemBars else lightAuthSystemBars
+            else -> lightAuthSystemBars
+        }
+
         val otpFlow = sendOtp
+        val preferences = LocalUiPreferences(applicationContext)
+        val initialDarkTheme = preferences.darkTheme()
+        val initialSystemBars = systemBarsFor(otpFlow?.authenticationState, initialDarkTheme)
+        enableEdgeToEdge(statusBarStyle = initialSystemBars, navigationBarStyle = initialSystemBars)
         val newChatFlow = ViewModelProvider(this)[NewChatViewModel::class.java]
         val chatFlow = ViewModelProvider(this)[ChatViewModel::class.java]
         setContent {
-            val preferences = remember { LocalUiPreferences(applicationContext) }
-            var darkTheme by remember { mutableStateOf(preferences.darkTheme()) }
+            var darkTheme by remember { mutableStateOf(initialDarkTheme) }
             val state = otpFlow?.authenticationState
-            val authenticated = state is AuthenticationState.Authenticated
-            val effectiveDark = if (authenticated) darkTheme else true
-            val showLightAuth = when (state) {
-                null, is AuthenticationState.Unauthenticated, AuthenticationState.Authenticating -> true
-                else -> false
+            val effectiveDark = when (state) {
+                is AuthenticationState.Authenticated, AuthenticationState.LoggingOut -> darkTheme
+                else -> true
             }
-            LaunchedEffect(effectiveDark, showLightAuth) {
-                val style = when {
-                    // Older navigation bars use the dark scrim when dark icons are unavailable.
-                    showLightAuth -> SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.BLACK)
-                    effectiveDark -> defaultSystemBars
-                    else -> SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
-                }
-                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            val systemBars = systemBarsFor(state, darkTheme)
+            LaunchedEffect(systemBars) {
+                enableEdgeToEdge(statusBarStyle = systemBars, navigationBarStyle = systemBars)
             }
             SandeshTheme(darkTheme = effectiveDark, dynamicColor = false) {
                 val snackbar = remember { SnackbarHostState() }
@@ -216,8 +234,19 @@ class MainActivity : ComponentActivity() {
         @Suppress("DEPRECATION")
         val appInfo = packageManager.getApplicationInfo(packageName, PackageManager.GET_META_DATA)
         val origin = appInfo.metaData?.getString("com.example.sandesh.SEND_OTP_ORIGIN")?.trim()?.trimEnd('/') ?: return null
-        val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
-                origin == "http://localhost:5261"
+ 
+//      val allowDevelopmentOtp = (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&  origin == "http://localhost:5261"
+        //
+        val isDebuggable =
+            (appInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+        val allowDevelopmentOtp =
+            isDebuggable && (
+                    origin == "http://localhost:5261" ||
+                            origin == "https://sandesh.plutosafe.in"
+                    )
+        //
+ 
         if (!allowDevelopmentOtp && !com.example.sandesh.data.auth.isProductionOrigin(origin)) return null
         val factory = viewModelFactory {
             initializer {
@@ -267,7 +296,7 @@ private fun AuthenticationContent(
         AuthenticationState.Restoring -> SessionProgress(padding, R.string.login_session_restoring)
         AuthenticationState.Saving -> SessionProgress(padding, R.string.login_session_saving)
         AuthenticationState.Invalidating -> SessionProgress(padding, R.string.login_session_invalidating)
-        AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress)
+        AuthenticationState.LoggingOut -> SessionProgress(padding, R.string.login_logout_progress, darkTheme = darkTheme)
         is AuthenticationState.Authenticated -> {
             val context = LocalContext.current.applicationContext
             val contactNames = remember(state.session) {
@@ -292,6 +321,10 @@ private fun AuthenticationContent(
             val activity by sendOtp.chatActivity.collectAsState()
             val dashboardStateHolder = rememberSaveableStateHolder()
             val privacy = remember(state.session) { PrivacyUiState() }
+            val dashboardSensitiveRevision = contentRevision.sensitiveVersion
+            val dashboardState = rememberChatsDashboardState(state.session, dashboardSensitiveRevision, privacy)
+            val latestDashboardState by rememberUpdatedState(dashboardState)
+            var chatActionBusy by remember(state.session) { mutableStateOf(false) }
             val latestInteraction by rememberUpdatedState(lastInteraction)
             val latestForeground by rememberUpdatedState(foreground)
             val latestProtection by rememberUpdatedState(protectScreen)
@@ -320,7 +353,16 @@ private fun AuthenticationContent(
             val protecting = privacy.grant != null || privacy.prompt != null || privacy.showSettings
             LaunchedEffect(protecting) { latestProtection(protecting) }
             LaunchedEffect(state.session, privacy.reload, contentRevision.sensitiveVersion, foreground, signalRState) {
-                try { privacy.settings = PrivacyClient.settings(state.session) }
+                try {
+                    val settings = PrivacyClient.settings(state.session)
+                    val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                    if (current?.session === state.session &&
+                        sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+                    ) {
+                        privacy.settings = settings
+                        dashboardState.archiveAvailability.applySections(settings.hasArchivedChats)
+                    }
+                }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (failure: PrivacyFailure) { if (failure.status == 401) sendOtp.onConversationUnauthorized(state.session) }
                 catch (_: Exception) { /* Keep public chat usable offline. */ }
@@ -385,11 +427,17 @@ private fun AuthenticationContent(
                     }
                 }
             }
-            val historyGateway = remember(sendOtp) {
+            val historyGateway = remember(sendOtp, chat) {
                 MessageHistoryGateway { session, conversationId, pageNumber, pageSize ->
-                    sendOtp.loadMessageHistory(
-                        session, conversationId, pageNumber, pageSize
-                    )
+                    val result = sendOtp.loadMessageHistory(session, conversationId, pageNumber, pageSize)
+                    if (result == MessageHistoryResult.Restricted &&
+                        chat.selection?.conversationId == conversationId &&
+                        (sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === session
+                    ) {
+                        // Access denied in a chat also retires its retained dashboard preview.
+                        latestDashboardState.invalidate()
+                    }
+                    result
                 }
             }
 
@@ -481,18 +529,11 @@ private fun AuthenticationContent(
                 }
             }
 
-            val status = when (state.validation) {
-                Validation.Pending -> R.string.login_session_validation_pending
-                Validation.Unavailable -> R.string.login_session_validation_unavailable
-                Validation.Confirmed -> null
-            }
-            val sessionNotice = if (status != null) stringResource(status) else null
-
             val actionScope = rememberCoroutineScope()
             var chatAction by remember(state.session) { mutableStateOf<ConversationActionRequest?>(null) }
-            var chatActionBusy by remember(state.session) { mutableStateOf(false) }
             var chatActionNotice by remember(state.session) { mutableStateOf<String?>(null) }
             val selectedChat = chat.selection
+            var contactArchiveOverride by remember(state.session, selectedChat) { mutableStateOf<Boolean?>(null) }
             LaunchedEffect(selectedChat) { if (selectedChat == null) chatAction = null }
             chatAction?.let { request ->
                 ConversationActionDialog(request, onDismiss = { chatAction = null }, onConfirm = {
@@ -501,10 +542,21 @@ private fun AuthenticationContent(
                         (!request.conversation.isLocked || privacy.grant?.valid() == true) &&
                         signalRState == SessionSignalRConnectionState.Connected && !chat.history.fromCache && !chat.history.restricted) {
                         chatActionBusy = true
+                        dashboardState.invalidate()
                         actionScope.launch {
                             try {
                                 when (val result = sendOtp.performConversationAction(state.session, request.conversation.conversationId, request.action)) {
-                                    ConversationActionResult.Success -> chatActionNotice = request.action.successMessage
+                                    ConversationActionResult.Success -> {
+                                        // Update Contact Details without changing the selection used by history requests.
+                                        if (chat.selection === selectedChat) {
+                                            when (request.action) {
+                                                ConversationAction.Archive -> contactArchiveOverride = true
+                                                ConversationAction.Unarchive -> contactArchiveOverride = false
+                                                else -> Unit
+                                            }
+                                        }
+                                        chatActionNotice = request.action.successMessage
+                                    }
                                     ConversationActionResult.Unauthorized -> sendOtp.onConversationUnauthorized(state.session)
                                     is ConversationActionResult.Failure -> chatActionNotice = result.message
                                 }
@@ -524,6 +576,15 @@ private fun AuthenticationContent(
                         contentPadding = padding,
                         modifier = paneModifier,
                         session = state.session,
+                        dashboardState = dashboardState,
+                        isSessionCurrent = {
+                            val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                            current != null && current.session === state.session &&
+                                System.currentTimeMillis() < current.session.expiresAtMillis &&
+                                SystemClock.elapsedRealtime() < current.elapsedDeadline &&
+                                sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+                        },
+                        chatMutationInProgress = chatActionBusy,
                         onLogout = { showLogoutConfirmation = true },
                         onBlockedUsers = {
                             if (expandedLayout) chat.closeConversation()
@@ -550,11 +611,10 @@ private fun AuthenticationContent(
                         },
                         refreshKey = dashboardRefresh,
                         liveRevision = contentRevision.version,
-                        sensitiveRevision = contentRevision.sensitiveVersion,
+                        sensitiveRevision = dashboardSensitiveRevision,
                         loadConversations = sendOtp::loadConversations,
                         performAction = sendOtp::performConversationAction,
                         highlightedConversationId = highlightedConversationId,
-                        sessionNotice = sessionNotice,
                         signalRState = signalRState,
                         privacy = privacy,
                         onExitPrivacy = { exitPrivacy() },
@@ -585,6 +645,14 @@ private fun AuthenticationContent(
                         typingAllowed = blockControl.canCompose,
                         privacyAuthorized = privateAuthorized,
                     )
+                    val locationSensitiveRevision = contentRevision.sensitiveVersion
+                    val authorizeLocationSend = {
+                        latestForeground && blockControl.canCompose && chat.selection === selectedChat &&
+                            !chatActionBusy && !privacy.busy &&
+                            sendOtp.contentRevision.value.sensitiveVersion == locationSensitiveRevision &&
+                            (!selectedChat.isLocked || privacy.grant?.valid() == true) &&
+                            sendOtp.canUseMedia(state.session)
+                    }
                     val chatPane: @Composable (Modifier) -> Unit = { paneModifier ->
                         ChatScreen(
                         contentPadding = padding,
@@ -603,12 +671,14 @@ private fun AuthenticationContent(
                         },
                         onConversationAction = { chatAction = it },
                         conversationActionBusy = chatActionBusy || privacy.busy,
+                        contactActionsArchived = contactArchiveOverride ?: selectedChat.isArchived,
                         onPrivacyAction = if (privacy.settings != null) ({
                             if (privacy.settings?.pinConfigured == true) privacy.ask(if (selectedChat.isLocked) PrivacyOperation.Remove else PrivacyOperation.Lock, selectedChat.conversationId)
                             else privacy.ask(PrivacyOperation.Setup)
                         }) else null,
                         history = chat.history,
                         composer = chat.composer,
+                        locationSend = chat.locationSendState,
                         actions = chat.actions,
                         participantActivity = participantActivity,
                         receipts = activity.receipts,
@@ -620,9 +690,27 @@ private fun AuthenticationContent(
                             }
                         },
                         mediaAuthorized = { sendOtp.canUseMedia(state.session) && chat.selection == selectedChat && !chat.history.restricted && (!selectedChat.isLocked || privateAuthorized) },
+                        locationSnapshotsForeground = foreground,
+                        locationMessageAuthorized = { message ->
+                            val owner = sendOtp.authenticationState as? AuthenticationState.Authenticated
+                            owner != null && owner.session === state.session &&
+                                System.currentTimeMillis() < owner.session.expiresAtMillis &&
+                                SystemClock.elapsedRealtime() < owner.elapsedDeadline &&
+                                chat.selection === selectedChat && !chat.history.restricted &&
+                                sendOtp.contentRevision.value.sensitiveVersion == locationSensitiveRevision &&
+                                (!selectedChat.isLocked || (latestForeground && privacy.grant?.valid() == true)) &&
+                                message.conversationId == selectedChat.conversationId &&
+                                chat.history.messages.any { it.id == message.id && !it.isDeletedForEveryone && it.location == message.location }
+                        },
                         onAttachment = { if (blockControl.canCompose) chat.addAttachment(state.session, selectedChat.conversationId, it) },
                         onRemoveAttachment = chat::removeAttachment,
-                        onLocation = { if (blockControl.canCompose) chat.setLocation(it) },
+                        onSendLocation = { point ->
+                            chat.sendDirectLocation(state.session, selectedChat, point, mediaGateway, authorizeLocationSend)
+                        },
+                        onRetryLocation = {
+                            chat.retryDirectLocation(state.session, selectedChat, mediaGateway, authorizeLocationSend)
+                        },
+                        onDismissLocation = { chat.dismissDirectLocation(state.session, selectedChat) },
                         onDiscardDraft = chat::discardDraft,
                         onSelectMessage = chat::selectMessage,
                         onDismissActions = chat::dismissMessageActions,
@@ -687,6 +775,7 @@ private fun AuthenticationContent(
             PrivacyDialogs(state.session, privacy, sendOtp, onGrant = { acceptGrant(it) }, onExit = { exitPrivacy() })
             if (showLogoutConfirmation && !showNewChat && selectedChat == null) {
                 LogoutConfirmationDialog(
+                    darkTheme = darkTheme,
                     onCancel = { showLogoutConfirmation = false },
                     onConfirm = {
                         showLogoutConfirmation = false
@@ -700,19 +789,21 @@ private fun AuthenticationContent(
 }
 
 @Composable
-private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit) {
+private fun LogoutConfirmationDialog(darkTheme: Boolean, onCancel: () -> Unit, onConfirm: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val foregroundColor = if (darkTheme) colors.onSurface else ChatsCharcoal
     AlertDialog(
         onDismissRequest = onCancel,
-        containerColor = CardBackground,
-        titleContentColor = Color.White,
-        textContentColor = SecondaryText,
+        containerColor = if (darkTheme) colors.surfaceVariant else Color.White,
+        titleContentColor = foregroundColor,
+        textContentColor = colors.onSurfaceVariant,
         title = { Text(stringResource(R.string.login_logout_title)) },
         text = { Text(stringResource(R.string.login_logout_message)) },
         dismissButton = {
             TextButton(
                 onClick = onCancel,
                 modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = SecondaryText)
+                colors = ButtonDefaults.textButtonColors(contentColor = foregroundColor)
             ) {
                 Text(stringResource(R.string.login_logout_cancel))
             }
@@ -721,7 +812,7 @@ private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit
             Button(
                 onClick = onConfirm,
                 modifier = Modifier.heightIn(min = 48.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+                colors = ButtonDefaults.buttonColors(containerColor = colors.error, contentColor = colors.onError)
             ) {
                 Text(stringResource(R.string.login_logout_action))
             }
@@ -730,14 +821,33 @@ private fun LogoutConfirmationDialog(onCancel: () -> Unit, onConfirm: () -> Unit
 }
 
 @Composable
-private fun SessionProgress(padding: PaddingValues, title: Int) {
-    LoginScreenLayout(padding) {
-        Text(
-            text = stringResource(title),
-            color = Color.White,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-        )
-        CircularProgressIndicator(color = RoyalBlue)
+private fun SessionProgress(padding: PaddingValues, title: Int, darkTheme: Boolean = false) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(if (darkTheme) colors.surface else Color.White)
+            .padding(padding)
+            .consumeWindowInsets(padding)
+            .imePadding(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = stringResource(title),
+                color = if (darkTheme) colors.onSurface else ChatsCharcoal,
+                style = MaterialTheme.typography.bodyLarge,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+            )
+            CircularProgressIndicator(color = if (darkTheme) ChatsDarkAccent else ChatsTeal)
+        }
     }
 }
 
@@ -754,23 +864,37 @@ private fun StorageRecoveryScreen(padding: PaddingValues, sendOtp: SendOtpViewMo
         Recovery.Save -> R.string.login_session_retry_save
         Recovery.Invalidate -> R.string.login_session_retry_clear
     }
-    LoginScreenLayout(padding) {
-        VerificationHeading(
-            title = stringResource(R.string.login_session_recovery_title),
-            subtitle = stringResource(message)
+    LightAuthLayout(padding) {
+        val colors = MaterialTheme.colorScheme
+        Text(
+            text = stringResource(R.string.login_session_recovery_title),
+            modifier = Modifier.fillMaxWidth().semantics { heading() },
+            color = colors.onBackground,
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center
+        )
+        Text(
+            text = stringResource(message),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 28.dp),
+            color = colors.onBackground.copy(alpha = 0.8f),
+            style = MaterialTheme.typography.bodyMedium,
+            textAlign = TextAlign.Center
         )
         Button(
             onClick = sendOtp::retryStorage,
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = RoyalBlue, contentColor = Color.White)
+            shape = RoundedCornerShape(24.dp),
+            elevation = null,
+            colors = ButtonDefaults.buttonColors(containerColor = colors.primary, contentColor = colors.onPrimary)
         ) {
-            Text(stringResource(retry))
+            Text(stringResource(retry), fontWeight = FontWeight.Medium)
         }
         if (reason != Recovery.Invalidate) {
             TextButton(
                 onClick = sendOtp::discardStoredSession,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = SecondaryText)
+                colors = ButtonDefaults.textButtonColors(contentColor = colors.primary)
             ) {
                 Text(stringResource(R.string.login_session_discard))
             }

@@ -1,3 +1,4 @@
+# Pins the shared Gradle dependency and plugin versions.
 [versions]
 agp = "9.5.3"
 coreKtx = "1.10.1"
@@ -10,6 +11,8 @@ kotlin = "2.2.10"
 composeBom = "2026.02.01"
 signalr = "10.0.15"
 okhttp = "4.12.0"
+maplibre = "13.5.5"
+playServicesLocation = "21.4.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -29,6 +32,8 @@ androidx-compose-material3 = { group = "androidx.compose.material3", name = "mat
 
 signalr = { group = "com.microsoft.signalr", name = "signalr", version.ref = "signalr" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
+maplibre-android-opengl = { group = "org.maplibre.gl", name = "android-sdk-opengl", version.ref = "maplibre" }
+play-services-location = { group = "com.google.android.gms", name = "play-services-location", version.ref = "playServicesLocation" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
