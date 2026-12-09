@@ -1,3 +1,4 @@
+// Covers chat message actions, receipts, and outbound message contracts.
 package com.example.sandesh.ui.chats
 
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
@@ -272,21 +273,34 @@ class AdvancedMessagingTest {
 
     @Test
     fun locationOnlySend_usesExistingMediaGatewayAndRejectsInvalidCoordinates() {
-        val vm = readyVm(emptyList())
-        vm.setLocation(com.example.sandesh.model.SharedLocation(91.0, 0.0))
-        assertNull(vm.composer.location)
+        val original = message(1)
+        val vm = readyVm(listOf(original))
+        val selected = requireNotNull(vm.selection)
+        vm.beginReply(original)
+        vm.updateDraft("Draft reply")
+        val draft = vm.composer
+
+        val invalidPoint = com.example.sandesh.model.SharedLocation(91.0, 0.0)
         val point = com.example.sandesh.model.SharedLocation(22.7, 75.8)
-        vm.setLocation(point)
         var sent = false
-        vm.sendMessage(noSend(), MediaSendGateway { _, _, text, _, _, ids, location ->
+        val gateway = MediaSendGateway { owner, conversationId, text, _, replyId, ids, location ->
+            assertEquals(session, owner)
+            assertEquals(selected.conversationId, conversationId)
             assertEquals("", text)
+            assertNull(replyId)
             assertTrue(ids.isEmpty())
             assertEquals(point, location)
             sent = true
             MessageSendResult.Accepted
-        })
+        }
+
+        assertFalse(vm.sendDirectLocation(session, selected, invalidPoint, gateway) { true })
+        assertFalse(sent)
+        assertNull(vm.locationSendState)
+        assertTrue(vm.sendDirectLocation(session, selected, point, gateway) { true })
         assertTrue(sent)
-        assertNull(vm.composer.location)
+        assertNull(vm.locationSendState)
+        assertEquals(draft, vm.composer)
     }
 
     @Test
