@@ -1,8 +1,11 @@
+// Manages New Chat number entry, user lookup, and conversation creation.
 package com.example.sandesh.ui.chats
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
@@ -17,7 +20,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private const val IndianCountryCode = "+91"
-private val IndianNationalNumber = Regex("[6-9][0-9]{9}")
+private const val IndianMobileStart = "[6-9]"
+private val IndianNationalNumber = Regex("$IndianMobileStart[0-9]{9}")
+private val IndianNationalNumberEdit = Regex("$IndianMobileStart[0-9]{0,9}")
 
 internal fun invitationPreviewEnabled(): Boolean =
     com.example.sandesh.BuildConfig.DEBUG && com.example.sandesh.BuildConfig.ENABLE_INVITATION_PREVIEW
@@ -131,11 +136,21 @@ internal class NewChatViewModel(
     private val scopeOverride: CoroutineScope? = null,
     private val invitationEnabled: () -> Boolean = ::invitationPreviewEnabled,
 ) : ViewModel() {
-    var mobileNumber by mutableStateOf("")
+    var mobileNumberInput by mutableStateOf(TextFieldValue())
         private set
+
+    val mobileNumber: String
+        get() = mobileNumberInput.text
 
     var state by mutableStateOf<NewChatUiState>(NewChatUiState.Idle)
         private set
+
+    private var rejectedNumberEdit by mutableStateOf(false)
+
+    val canSearch: Boolean
+        get() = !rejectedNumberEdit && IndianNationalNumber.matches(mobileNumber) &&
+            state != NewChatUiState.Searching && state !is NewChatUiState.CreatingConversation &&
+            state != NewChatUiState.Inviting
 
     private val requestScope: CoroutineScope
         get() = scopeOverride ?: viewModelScope
@@ -158,20 +173,66 @@ internal class NewChatViewModel(
     }
 
     fun updateMobileNumber(input: String) {
-        if (state is NewChatUiState.CreatingConversation) return
-        if (input == mobileNumber) return
+        editMobileNumber(TextFieldValue(input, selection = TextRange(input.length)))
+    }
 
-        mobileNumber = input
+    fun editMobileNumber(input: TextFieldValue) {
+        if (state is NewChatUiState.CreatingConversation || state == NewChatUiState.Inviting) return
+
+        val accepted = mobileNumberInput
+        val cursor = accepted.selection.start
+        if (accepted.selection.collapsed &&
+            IndianNationalNumber.matches(accepted.text) &&
+            input.text.length == accepted.text.length + 1 &&
+            input.text[cursor] in '0'..'9' &&
+            input.text.removeRange(cursor, cursor + 1) == accepted.text
+        ) return
+
+        if (input.text == accepted.text) {
+            mobileNumberInput = input
+            return
+        }
+
         requestJob?.cancel()
         requestJob = null
         activeSearchQuery = null
         requestGeneration++
         selectedUser = null
         lastAction = null
+
+        if (input.text.isEmpty() || IndianNationalNumberEdit.matches(input.text)) {
+            mobileNumberInput = input
+        } else {
+            when (val normalized = normalizeIndianMobileNumber(input.text)) {
+                is MobileNumberNormalization.Valid -> {
+                    val nationalNumber = normalized.nationalNumber
+                    val firstToken = input.text.firstOrNull { !it.isWhitespace() && it != '-' }
+                    val prefixLength = if (firstToken == '+') IndianCountryCode.length - 1 else 0
+                    fun nationalOffset(offset: Int): Int =
+                        (input.text.take(offset).count { it in '0'..'9' } - prefixLength)
+                            .coerceIn(0, nationalNumber.length)
+
+                    mobileNumberInput = TextFieldValue(
+                        text = nationalNumber,
+                        selection = TextRange(nationalOffset(input.selection.start), nationalOffset(input.selection.end)),
+                    )
+                }
+                else -> {
+                    // Keep the last accepted edit visible but prevent it from being searched after a rejected paste.
+                    rejectedNumberEdit = true
+                    val message = (normalized as? MobileNumberNormalization.Invalid)?.message
+                        ?: "Enter a valid 10-digit Indian mobile number."
+                    state = NewChatUiState.InvalidInput(message)
+                    return
+                }
+            }
+        }
+        rejectedNumberEdit = false
         state = NewChatUiState.Idle
     }
 
     fun search(session: SessionRecord) {
+        if (rejectedNumberEdit || state is NewChatUiState.CreatingConversation || state == NewChatUiState.Inviting) return
         val normalized = when (val result = normalizeIndianMobileNumber(mobileNumber)) {
             MobileNumberNormalization.Empty -> {
                 state = NewChatUiState.InvalidInput("Enter a mobile number.")
@@ -326,7 +387,8 @@ internal class NewChatViewModel(
         requestJob = null
         requestGeneration++
         activeSearchQuery = null
-        mobileNumber = ""
+        mobileNumberInput = TextFieldValue()
+        rejectedNumberEdit = false
         selectedUser = null
         lastAction = null
         state = NewChatUiState.Idle
@@ -347,7 +409,8 @@ internal class NewChatViewModel(
         activeSearchQuery = null
         boundUserId = null
         boundToken = null
-        mobileNumber = ""
+        mobileNumberInput = TextFieldValue()
+        rejectedNumberEdit = false
         selectedUser = null
         lastAction = null
         state = NewChatUiState.Idle
