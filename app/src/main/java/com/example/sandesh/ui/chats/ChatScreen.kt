@@ -59,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -98,10 +99,12 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -120,6 +123,7 @@ import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.MessageReceipt
 import com.example.sandesh.model.ReceiptLevel
 import com.example.sandesh.model.receiptLevel
+import com.example.sandesh.ui.maps.LocationMapSnapshots
 import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsMint
@@ -163,6 +167,7 @@ internal fun ChatScreen(
     setBlocked: suspend (Boolean) -> BlockResult<Boolean>,
     history: ChatHistoryState,
     composer: ComposerState,
+    locationSend: LocationSendState?,
     actions: MessageActionState,
     participantActivity: ParticipantActivity,
     receipts: Map<Int, MessageReceipt>,
@@ -184,9 +189,13 @@ internal fun ChatScreen(
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
     mediaAuthorized: () -> Boolean,
+    locationSnapshotsForeground: Boolean,
+    locationMessageAuthorized: (ChatMessage) -> Boolean,
     onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
-    onLocation: (com.example.sandesh.model.SharedLocation?) -> Unit,
+    onSendLocation: (com.example.sandesh.model.SharedLocation) -> Boolean,
+    onRetryLocation: () -> Unit,
+    onDismissLocation: () -> Unit,
     privacyAuthorized: Boolean = false,
     contactAlias: String? = null,
     onSaveContactAlias: (String) -> Boolean = { false },
@@ -201,6 +210,13 @@ internal fun ChatScreen(
     val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
     var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    // Protected chats never request third-party tiles for their message coordinates.
+    val locationSnapshots = remember(session, selection.conversationId, selection.isLocked, history.restricted) {
+        if (selection.isLocked || history.restricted) null else LocationMapSnapshots()
+    }
+    DisposableEffect(locationSnapshots) {
+        onDispose { locationSnapshots?.close() }
+    }
     val coroutineScope = rememberCoroutineScope()
     val canChangeBlock = canShowContactInfo && connected && !history.fromCache &&
             blockControl.blocked != null && !blockControl.busy && !composer.sending && !mediaBusy && !actions.busy
@@ -463,19 +479,35 @@ internal fun ChatScreen(
                         if (canChangeBlock) blockControl.pending = false
                     })
                 } else Column(Modifier.background(messageAreaColor)) {
-                    MediaComposerTools(session, selection.conversationId, composer,
-                        enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
-                        busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
-                        onAttachment = onAttachment, onRemove = onRemoveAttachment, onLocation = onLocation
-                    ) { mediaActions, draftControls ->
-                        key(session, selection.conversationId) {
+                    locationSend?.let { state ->
+                        val canRetryLocation = connected && !history.fromCache && history.loadedPage > 0 &&
+                            !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
+                            composer.attachments.isEmpty() && !mediaBusy && !conversationActionBusy
+                        LocationSendFeedback(
+                            state = state,
+                            canRetry = canRetryLocation,
+                            onRetry = { if (!mediaBusy) onRetryLocation() },
+                            onDismiss = onDismissLocation,
+                        )
+                    }
+                    key(session, selection.conversationId) {
+                        MediaComposerTools(session, selection.conversationId, composer,
+                            enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
+                            busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
+                            onAttachment = onAttachment, onRemove = onRemoveAttachment,
+                            locationSendPending = locationSend != null, onSendLocation = onSendLocation,
+                            recipientName = displayName, darkTheme = darkTheme,
+                        ) { mediaActions, draftControls, attachmentPreview ->
                             MessageComposer(
                                 state = composer,
-                                canSend = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && !mediaBusy && (composer.text.isNotBlank() || composer.attachments.isNotEmpty() || composer.location != null),
+                                canSend = connected && !history.fromCache && history.loadedPage > 0 &&
+                                    !composer.sending && locationSend?.sending != true && !mediaBusy &&
+                                    (composer.text.isNotBlank() || composer.attachments.isNotEmpty()),
                                 connected = connected,
                                 darkTheme = darkTheme,
                                 mediaActions = mediaActions,
                                 draftControls = draftControls,
+                                attachmentPreview = attachmentPreview,
                                 onValueChange = onDraftChange,
                                 onSend = onSend,
                                 onDiscardDraft = onDiscardDraft,
@@ -619,7 +651,9 @@ internal fun ChatScreen(
                 else -> {
                     val currentUserId = session.userId
                     // Leave a gutter opposite the bubble, including in split-screen and narrow windows.
-                    val bubbleMaxWidth = ((maxWidth - horizontalPadding * 2f) * 0.86f).coerceIn(0.dp, 320.dp)
+                    val availableWidth = (maxWidth - horizontalPadding * 2f).coerceAtLeast(0.dp)
+                    val bubbleMaxWidth = (availableWidth * 0.86f).coerceAtMost(320.dp)
+                    val imagePreviewWidth = availableWidth * 0.65f
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize().padding(bottom = footerSpace),
@@ -667,6 +701,14 @@ internal fun ChatScreen(
                             if (date != previousDate) {
                                 DateSeparator(date, darkTheme)
                             }
+                            val requestLocationSnapshot = if (locationSnapshots != null && locationSnapshotsForeground &&
+                                connected && !history.fromCache && message.location != null && !message.isDeletedForEveryone
+                            ) {
+                                val visible by remember(listState, message.id) {
+                                    derivedStateOf { listState.layoutInfo.visibleItemsInfo.any { it.key == message.id } }
+                                }
+                                visible
+                            } else false
                             MessageBubble(
                                 message = message,
                                 highlighted = highlightedMessageId == message.id,
@@ -674,8 +716,12 @@ internal fun ChatScreen(
                                 outgoing = message.senderId.equals(currentUserId, ignoreCase = true),
                                 darkTheme = darkTheme,
                                 maxWidth = bubbleMaxWidth,
+                                imagePreviewWidth = imagePreviewWidth,
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
+                                locationSnapshots = locationSnapshots,
+                                requestLocationSnapshot = requestLocationSnapshot,
+                                locationAuthorized = { locationMessageAuthorized(message) },
                                 onReplyClick = message.replyToMessageId?.let { replyId ->
                                     ({ jumpToMessage(replyId) })
                                 },
@@ -809,12 +855,16 @@ private fun MessageBubble(
     outgoing: Boolean,
     darkTheme: Boolean,
     maxWidth: Dp,
+    imagePreviewWidth: Dp,
     receipt: MessageReceipt?,
     onLongClick: () -> Unit,
     onReplyClick: (() -> Unit)?,
     session: SessionRecord,
     connected: Boolean,
     mediaAuthorized: () -> Boolean,
+    locationSnapshots: LocationMapSnapshots?,
+    requestLocationSnapshot: Boolean,
+    locationAuthorized: () -> Boolean,
 ) {
     val scheme = MaterialTheme.colorScheme
     val bubbleColor = when {
@@ -902,7 +952,9 @@ private fun MessageBubble(
                 MediaMessageContent(
                     message, session, connected, mediaAuthorized,
                     inlineCardColor = insetColor, darkTheme = darkTheme, onMessageLongClick = onLongClick,
-                    imageMetadata = imageMetadata,
+                    imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth,
+                    locationSnapshots = locationSnapshots, requestLocationSnapshot = requestLocationSnapshot,
+                    locationAuthorized = locationAuthorized,
                 )
                 if (message.isDeletedForEveryone || message.text.isNotBlank() || (message.attachments.isEmpty() && message.location == null)) Text(
                     text = displayText,
@@ -982,6 +1034,41 @@ private fun ReceiptIndicator(level: ReceiptLevel, onImage: Boolean) {
 private val ComposerActionSize = 48.dp
 
 @Composable
+private fun LocationSendFeedback(
+    state: LocationSendState,
+    canRetry: Boolean,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val message = when {
+        state.sending -> stringResource(R.string.chat_location_sending)
+        state.unconfirmed -> stringResource(R.string.chat_location_send_unconfirmed)
+        else -> state.error ?: stringResource(R.string.chat_location_send_failed)
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Row(
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.sending) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            Text(message, style = MaterialTheme.typography.bodySmall,
+                color = if (state.sending) scheme.onSurfaceVariant else scheme.error)
+        }
+        if (!state.sending) {
+            if (state.unconfirmed && state.error != null) {
+                Text(state.error, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+            }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(enabled = canRetry, onClick = onRetry) { Text(stringResource(R.string.chat_retry)) }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.chat_location_send_dismiss)) }
+            }
+        }
+    }
+}
+
+@Composable
 private fun MessageComposer(
     state: ComposerState,
     canSend: Boolean,
@@ -989,6 +1076,7 @@ private fun MessageComposer(
     darkTheme: Boolean,
     mediaActions: ComposerMediaActions,
     draftControls: @Composable () -> Unit,
+    attachmentPreview: DraftAttachmentPreview,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
     onDiscardDraft: () -> Unit,
@@ -1020,6 +1108,14 @@ private fun MessageComposer(
         val previousText = currentField().text
         editingValue = value
         if (value.text != previousText) onValueChange(value.text)
+    }
+    fun applyTypedValue(value: TextFieldValue) {
+        val closed = if (value.text != field.text && value.composition == null && value.selection.collapsed)
+            findEmojiToken(value.text, value.selection.end, closed = true) else null
+        val emoji = closed?.let { catalog?.resolve(it.query)?.emoji }
+        if (closed != null && emoji != null) {
+            applyValue(TextFieldValue(value.text.replaceRange(closed.start, closed.end, emoji), TextRange(closed.start + emoji.length)))
+        } else applyValue(value)
     }
     fun insertEmoji(
         emoji: String,
@@ -1077,6 +1173,69 @@ private fun MessageComposer(
             mediaActions.onCamera()
         }
     }
+
+    val sendButton: @Composable (Boolean, () -> Unit) -> Unit = { enabled, beforeSend ->
+        val sendLabel = stringResource(
+            if (state.uncertain) R.string.chat_composer_retry else R.string.chat_composer_send,
+        )
+        FilledIconButton(
+            onClick = { beforeSend(); onSend() },
+            enabled = enabled,
+            modifier = Modifier.size(ComposerActionSize).semantics { contentDescription = sendLabel },
+            shape = CircleShape,
+            colors = IconButtonDefaults.filledIconButtonColors(
+                containerColor = ChatsTeal,
+                contentColor = Color.White,
+                disabledContainerColor = if (darkTheme) scheme.surfaceVariant else ChatsMint,
+                disabledContentColor = scheme.onSurfaceVariant,
+            ),
+        ) {
+            if (state.sending) CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                color = LocalContentColor.current,
+            ) else ComposerIcon(ComposerGlyph.Send)
+        }
+    }
+
+    // The composer and attachment previews share one caption draft and shortcode handler.
+    attachmentPreview(
+        {
+            Surface(shape = RoundedCornerShape(24.dp), color = if (darkTheme) scheme.surfaceVariant else ChatsMint) {
+                Column {
+                    EmojiSuggestionRow(suggestions) { entry ->
+                        if (token != null && catalog != null) insertEmoji(
+                            entry.emoji, start = token.start, end = emojiReplacementEnd(field.text, token, catalog),
+                        )
+                    }
+                    BasicTextField(
+                        value = field,
+                        onValueChange = ::applyTypedValue,
+                        enabled = inputEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                        textStyle = textStyle,
+                        cursorBrush = SolidColor(cursorColor),
+                        maxLines = 2,
+                        decorationBox = { innerTextField ->
+                            Box(
+                                Modifier.heightIn(min = ComposerActionSize).padding(horizontal = 14.dp, vertical = 8.dp),
+                                contentAlignment = Alignment.CenterStart,
+                            ) {
+                                if (field.text.isEmpty()) Text(
+                                    stringResource(R.string.chat_image_caption),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = inputColor.copy(alpha = 0.75f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                innerTextField()
+                            }
+                        },
+                    )
+                }
+            }
+        },
+        { beforeSend -> sendButton(canSend, beforeSend) },
+    )
 
     Column {
         // Measure the editor and active panel first, then scroll the supporting controls in the remaining space.
@@ -1139,14 +1298,7 @@ private fun MessageComposer(
                             }
                             BasicTextField(
                                 value = field,
-                                onValueChange = { value ->
-                                    val closed = if (value.text != field.text && value.composition == null && value.selection.collapsed)
-                                        findEmojiToken(value.text, value.selection.end, closed = true) else null
-                                    val emoji = closed?.let { catalog?.resolve(it.query)?.emoji }
-                                    if (closed != null && emoji != null) {
-                                        applyValue(TextFieldValue(value.text.replaceRange(closed.start, closed.end, emoji), TextRange(closed.start + emoji.length)))
-                                    } else applyValue(value)
-                                },
+                                onValueChange = ::applyTypedValue,
                                 enabled = inputEnabled,
                                 modifier = Modifier
                                     .weight(1f)
@@ -1182,26 +1334,8 @@ private fun MessageComposer(
                         if (stackMediaButtons) Row(Modifier.align(Alignment.End)) { mediaButtons() }
                     }
                 }
-                val sendLabel = stringResource(
-                    if (state.uncertain) R.string.chat_composer_retry else R.string.chat_composer_send,
-                )
-                FilledIconButton(
-                    onClick = onSend,
-                    enabled = canSend,
-                    modifier = Modifier.size(ComposerActionSize).semantics { contentDescription = sendLabel },
-                    shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = ChatsTeal,
-                        contentColor = Color.White,
-                        disabledContainerColor = if (darkTheme) scheme.surfaceVariant else ChatsMint,
-                        disabledContentColor = scheme.onSurfaceVariant,
-                    ),
-                ) {
-                    if (state.sending) CircularProgressIndicator(
-                        modifier = Modifier.size(20.dp),
-                        color = LocalContentColor.current,
-                    ) else ComposerIcon(ComposerGlyph.Send)
-                }
+                // Editable attachments go through the preview. An unconfirmed send keeps its retry path.
+                sendButton(canSend && (state.uncertain || state.attachments.isEmpty())) {}
             }
         }
         if (panelEligible) {
