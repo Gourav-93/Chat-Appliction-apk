@@ -1,4 +1,4 @@
-// Displays chat lists, folder navigation, search, and responsive conversation action menus.
+// Displays chat lists, folder navigation, search, and responsive conversation and profile menus.
 package com.example.sandesh.ui.chats
 
 import android.os.Build
@@ -34,6 +34,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -58,6 +59,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -335,6 +337,7 @@ internal fun ChatListScreen(
     }
 
     val archivedSection = section == ConversationSection.Archived
+    val lockedSection = section == ConversationSection.Locked
     val sectionState = dashboardState.stateFor(section)
     val snapshot = if (grant == null) sectionState.snapshot
     else remember(owner, pausedForMutation) { ChatsSnapshot() }
@@ -927,7 +930,11 @@ internal fun ChatListScreen(
 
     Surface(
         modifier = modifier.fillMaxSize(),
-        color = if (darkTheme) MaterialTheme.colorScheme.surface else Color.White,
+        color = when {
+            !darkTheme -> Color.White
+            lockedSection -> ChatsCharcoal
+            else -> MaterialTheme.colorScheme.surface
+        },
         contentColor = if (darkTheme) MaterialTheme.colorScheme.onSurface else ChatsCharcoal,
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -952,7 +959,7 @@ internal fun ChatListScreen(
                     },
             ) {
                 if (selectedArchive != null && selectedArchiveName != null) {
-                    ArchivedChatsHeader(
+                    ChatsSectionHeader(
                         title = stringResource(R.string.chats_archive_selection_count, 1),
                         accent = accent,
                         backLabel = stringResource(R.string.chats_archive_clear_selection),
@@ -976,11 +983,43 @@ internal fun ChatListScreen(
                             ChatActionsMenu(selectedArchive, selectedArchiveName)
                         }
                     }
+                } else if (lockedSection) {
+                    ChatsSectionHeader(
+                        title = stringResource(R.string.chats_locked),
+                        accent = accent,
+                        backLabel = stringResource(R.string.chats_back_from_locked),
+                        backTint = accent,
+                        onBack = {
+                            if (searchOpen) closeSearch()
+                            returnToChats()
+                        },
+                    ) {
+                        ChatsIconButton(
+                            ChatsGlyph.Settings, stringResource(R.string.privacy_chat_lock_settings),
+                            enabled = !interactionBusy, tint = accent,
+                        ) {
+                            if (ownsSection() && !interactionBusy) privacy?.showSettings = true
+                        }
+                    }
+                    if (searchOpen) {
+                        ChatsSearchHeader(
+                            query, ::updateQuery, ::closeSearch, darkTheme,
+                            enabled = !interactionBusy, focusOnOpen = focusSearchOnOpen, lockedSection = true,
+                        )
+                    } else {
+                        ChatsSearchBar(darkTheme, enabled = !interactionBusy, lockedSection = true) {
+                            if (ownsSection() && !interactionBusy) {
+                                onPrivacyInteraction()
+                                focusSearchOnOpen = true
+                                searchOpen = true
+                            }
+                        }
+                    }
                 } else if (searchOpen) {
                     ChatsSearchHeader(query, ::updateQuery, ::closeSearch, darkTheme, enabled = !interactionBusy,
                         focusOnOpen = focusSearchOnOpen)
                 } else if (archivedSection) {
-                    ArchivedChatsHeader(
+                    ChatsSectionHeader(
                         title = stringResource(R.string.chats_archived),
                         accent = accent,
                         backLabel = stringResource(R.string.chat_back),
@@ -998,7 +1037,7 @@ internal fun ChatListScreen(
                 } else {
                     ChatsHeader(
                         session, darkTheme, accent, onToggleTheme, onLogout, onBlockedUsers,
-                        onPrivacySettings = { privacy?.showSettings = true },
+                        privacy = privacy,
                         showMenu = section != ConversationSection.Locked && !interactionBusy,
                     )
                 }
@@ -1008,15 +1047,11 @@ internal fun ChatListScreen(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                     contentPadding = PaddingValues(top = 4.dp, bottom = 8.dp),
                 ) {
-                    if (!searchOpen && !archivedSection) {
+                    if (!searchOpen && section == ConversationSection.Normal) {
                         item("heading") {
                             Column(Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 8.dp)) {
                                 Text(
-                                    when (section) {
-                                        ConversationSection.Normal -> stringResource(R.string.chats_title)
-                                        ConversationSection.Archived -> stringResource(R.string.chats_archived)
-                                        ConversationSection.Locked -> "Locked Chats"
-                                    },
+                                    stringResource(R.string.chats_title),
                                     modifier = Modifier.semantics { heading() },
                                     color = accent,
                                     style = MaterialTheme.typography.titleLarge,
@@ -1036,7 +1071,7 @@ internal fun ChatListScreen(
                             }
                         }
                         val settings = privacy?.settings
-                        if (section == ConversationSection.Normal && ownsSection() &&
+                        if (ownsSection() &&
                             dashboardState.archiveAvailability.hasChats(liveRevision)
                         ) {
                             item("archive_entry") {
@@ -1053,32 +1088,15 @@ internal fun ChatListScreen(
                                 }
                             }
                         }
-                        if (section == ConversationSection.Normal) {
-                            if (settings?.hasLockedChats == true && !settings.hideLockedChats) {
-                                item("sections") {
-                                    ChatsFolderEntry(
-                                        label = stringResource(R.string.chats_locked),
-                                        glyph = ChatsGlyph.Lock,
-                                        accent = accent,
-                                        enabled = !interactionBusy,
-                                    ) {
-                                        if (ownsSection()) privacy?.ask(PrivacyOperation.Unlock)
-                                    }
-                                }
-                            }
-                        } else {
+                        if (settings?.hasLockedChats == true && !settings.hideLockedChats) {
                             item("sections") {
-                                Column(Modifier.padding(horizontal = 16.dp)) {
-                                    TextButton(enabled = !interactionBusy, onClick = ::returnToChats) {
-                                        Text("Back to chats")
-                                    }
-                                    if (section == ConversationSection.Locked) {
-                                        TextButton(onClick = onExitPrivacy) { Text("Lock now") }
-                                        TextButton(enabled = !interactionBusy,
-                                            onClick = { if (ownsSection()) privacy?.showSettings = true }) {
-                                            Text("Chat Lock settings")
-                                        }
-                                    }
+                                ChatsFolderEntry(
+                                    label = stringResource(R.string.chats_locked),
+                                    glyph = ChatsGlyph.Lock,
+                                    accent = accent,
+                                    enabled = !interactionBusy,
+                                ) {
+                                    if (ownsSection()) privacy?.ask(PrivacyOperation.Unlock)
                                 }
                             }
                         }
@@ -1101,15 +1119,16 @@ internal fun ChatListScreen(
                     }
 
                     connectionStatus?.let { item("connection") { ChatsNotice(stringResource(it)) } }
-                    if (searching) {
-                        item("search_scope") { ChatsNotice(stringResource(R.string.chats_search_scope)) }
-                    }
                     if (pages.isEmpty() && activeLoad != null) {
                         item("initial_loading") { ChatsLoading(stringResource(R.string.chats_loading)) }
-                    } else if ((!searchOpen || searching) && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
+                    } else if (searching && filtered.isEmpty() && activeLoad == null && !loadQueued &&
+                        visibleFailure == null && !fromCache && hasAppliedRefresh(stamp) && ownsSection() &&
+                        !(candidate?.valid() == true && canVerifySecret())
+                    ) {
+                        item("search_empty") { ChatsSearchEmpty(darkTheme, accent) }
+                    } else if (!searchOpen && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
                         item("empty") {
                             ChatsNotice(when {
-                                searching -> stringResource(R.string.chats_no_matches)
                                 archivedSection -> stringResource(R.string.chats_archived_empty)
                                 section == ConversationSection.Locked -> "No locked chats."
                                 else -> stringResource(R.string.chats_empty)
@@ -1328,19 +1347,20 @@ private fun ChatActionMenuItem(
 }
 
 @Composable
-private fun ArchivedChatsHeader(
+internal fun ChatsSectionHeader(
     title: String,
     accent: Color,
     backLabel: String,
     onBack: () -> Unit,
     backEnabled: Boolean = true,
+    backTint: Color = Color.Unspecified,
     actions: @Composable RowScope.() -> Unit,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ChatsIconButton(ChatsGlyph.Back, backLabel, backEnabled, onBack)
+        ChatsIconButton(ChatsGlyph.Back, backLabel, backEnabled, tint = backTint, onClick = onBack)
         Text(
             title,
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp).semantics { heading() },
@@ -1381,7 +1401,7 @@ private fun ChatsHeader(
     onToggleTheme: () -> Unit,
     onLogout: () -> Unit,
     onBlockedUsers: () -> Unit,
-    onPrivacySettings: () -> Unit,
+    privacy: PrivacyUiState?,
     showMenu: Boolean,
 ) {
     Row(
@@ -1408,21 +1428,27 @@ private fun ChatsHeader(
             overflow = TextOverflow.Ellipsis,
         )
         if (showMenu) {
-            DashboardProfileMenu(session, darkTheme, onToggleTheme, onLogout, onBlockedUsers, onPrivacySettings)
+            DashboardProfileMenu(session, darkTheme, onToggleTheme, onLogout, onBlockedUsers, privacy)
         }
     }
 }
 
 @Composable
-private fun ChatsSearchBar(darkTheme: Boolean, enabled: Boolean, onSearch: () -> Unit) {
+private fun ChatsSearchBar(
+    darkTheme: Boolean,
+    enabled: Boolean,
+    lockedSection: Boolean = false,
+    onSearch: () -> Unit,
+) {
     val scheme = MaterialTheme.colorScheme
+    val searchLabel = stringResource(if (lockedSection) R.string.chats_search_locked else R.string.chats_search_action)
     Surface(
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
             .fillMaxWidth().clip(CircleShape)
             .clickable(
                 role = Role.Button,
                 enabled = enabled,
-                onClickLabel = stringResource(R.string.chats_search_action),
+                onClickLabel = searchLabel,
                 onClick = onSearch,
             ),
         shape = CircleShape,
@@ -1435,7 +1461,10 @@ private fun ChatsSearchBar(darkTheme: Boolean, enabled: Boolean, onSearch: () ->
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ChatsIcon(ChatsGlyph.Search)
-            Text(stringResource(R.string.chats_search_hint), style = MaterialTheme.typography.bodyLarge)
+            Text(
+                stringResource(if (lockedSection) R.string.chats_search_locked else R.string.chats_search_hint),
+                style = MaterialTheme.typography.bodyLarge,
+            )
         }
     }
 }
@@ -1448,8 +1477,12 @@ private fun ChatsSearchHeader(
     darkTheme: Boolean,
     enabled: Boolean,
     focusOnOpen: Boolean,
+    lockedSection: Boolean = false,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val tint = if (lockedSection) {
+        if (darkTheme) ChatsDarkAccent else ChatsTeal
+    } else Color.Unspecified
     val container = if (darkTheme) scheme.surfaceContainerHighest else ChatsMint
     val textColor = if (darkTheme) scheme.onSurface else ChatsCharcoal
     val requester = remember { FocusRequester() }
@@ -1466,9 +1499,12 @@ private fun ChatsSearchHeader(
         Modifier.fillMaxWidth().padding(end = 12.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ChatsIconButton(ChatsGlyph.Back, stringResource(R.string.chats_close_search), enabled, onClose)
-        val hint = stringResource(R.string.chats_search_hint)
-        val searchLabel = stringResource(R.string.chats_search_action)
+        ChatsIconButton(
+            if (lockedSection) ChatsGlyph.Close else ChatsGlyph.Back,
+            stringResource(R.string.chats_close_search), enabled, tint = tint, onClick = onClose,
+        )
+        val hint = stringResource(if (lockedSection) R.string.chats_search_locked else R.string.chats_search_hint)
+        val searchLabel = stringResource(if (lockedSection) R.string.chats_search_locked else R.string.chats_search_action)
         TextField(
             value = query,
             onValueChange = onQueryChange,
@@ -1478,8 +1514,9 @@ private fun ChatsSearchHeader(
             singleLine = true,
             shape = RoundedCornerShape(24.dp),
             placeholder = { Text(hint, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            leadingIcon = if (lockedSection) ({ ChatsIcon(ChatsGlyph.Search) }) else null,
             trailingIcon = if (query.isNotEmpty()) {
-                { ChatsIconButton(ChatsGlyph.Close, stringResource(R.string.chats_clear_search), enabled) { onQueryChange("") } }
+                { ChatsIconButton(ChatsGlyph.Close, stringResource(R.string.chats_clear_search), enabled, tint = tint) { onQueryChange("") } }
             } else null,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(
@@ -1495,12 +1532,38 @@ private fun ChatsSearchHeader(
                 unfocusedTextColor = textColor,
                 focusedPlaceholderColor = scheme.onSurfaceVariant,
                 unfocusedPlaceholderColor = scheme.onSurfaceVariant,
-                cursorColor = if (darkTheme) scheme.primary else ChatsTeal,
+                cursorColor = if (lockedSection && darkTheme) ChatsDarkAccent else if (darkTheme) scheme.primary else ChatsTeal,
                 focusedTrailingIconColor = scheme.onSurfaceVariant,
                 unfocusedTrailingIconColor = scheme.onSurfaceVariant,
                 focusedIndicatorColor = Color.Transparent,
                 unfocusedIndicatorColor = Color.Transparent,
             ),
+        )
+    }
+}
+
+@Composable
+private fun ChatsSearchEmpty(darkTheme: Boolean, accent: Color) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            modifier = Modifier.size(64.dp),
+            shape = CircleShape,
+            color = if (darkTheme) scheme.surfaceContainerHighest else ChatsMint,
+            contentColor = accent,
+        ) {
+            Box(contentAlignment = Alignment.Center) { ChatsIcon(ChatsGlyph.Search) }
+        }
+        Text(
+            stringResource(R.string.chats_no_matches),
+            modifier = Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
         )
     }
 }
@@ -1703,15 +1766,26 @@ private fun chatsTimestamp(raw: String?, window: ChatsDayWindow): String? {
 
 internal enum class ChatsGlyph {
     Search, Back, Close, Compose, Archive, Unarchive, Lock, Unlock, ClearMessages, ClearMedia, Delete, More,
-    UserSearch, Chat,
+    User, UserSearch, Chat, Settings, Blocked, BlockedUser, ShieldCheck, Warning, EyeOff,
 }
 
 @Composable
-private fun ChatsIconButton(glyph: ChatsGlyph, label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun ChatsIconButton(
+    glyph: ChatsGlyph,
+    label: String,
+    enabled: Boolean,
+    tint: Color = Color.Unspecified,
+    onClick: () -> Unit,
+) {
     IconButton(
         enabled = enabled,
         onClick = onClick,
         modifier = Modifier.size(48.dp).semantics { contentDescription = label },
+        colors = if (tint == Color.Unspecified) {
+            IconButtonDefaults.iconButtonColors()
+        } else {
+            IconButtonDefaults.iconButtonColors(contentColor = tint)
+        },
     ) {
         ChatsIcon(glyph)
     }
@@ -1807,6 +1881,14 @@ internal fun ChatsIcon(glyph: ChatsGlyph) {
                 line(10f, 10f, 10f, 17f)
                 line(14f, 10f, 14f, 17f)
             }
+            ChatsGlyph.User -> {
+                drawCircle(color, 3.5f * unit, Offset(12f * unit, 7f * unit), style = Stroke(stroke))
+                drawArc(
+                    color, 180f, 180f, false,
+                    Offset(5f * unit, 13f * unit), Size(14f * unit, 14f * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
             ChatsGlyph.UserSearch -> {
                 drawCircle(color, 3f * unit, Offset(8f * unit, 6f * unit), style = Stroke(stroke))
                 drawArc(
@@ -1829,6 +1911,71 @@ internal fun ChatsIcon(glyph: ChatsGlyph) {
                 line(4f, 21f, 4f, 5f)
                 line(8f, 10f, 16f, 10f)
                 line(8f, 13f, 13f, 13f)
+            }
+            ChatsGlyph.Blocked -> {
+                drawCircle(color, 8f * unit, style = Stroke(stroke))
+                line(6.4f, 6.4f, 17.6f, 17.6f)
+            }
+            ChatsGlyph.BlockedUser -> {
+                drawCircle(color, 3.3f * unit, Offset(9f * unit, 7f * unit), style = Stroke(stroke))
+                drawArc(
+                    color, 180f, 155f, false,
+                    Offset(3f * unit, 12f * unit), Size(12f * unit, 10f * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+                drawCircle(color, 4f * unit, Offset(17.5f * unit, 17f * unit), style = Stroke(stroke))
+                line(14.7f, 14.2f, 20.3f, 19.8f)
+            }
+            ChatsGlyph.EyeOff -> {
+                val outline = Path().apply {
+                    moveTo(3f * unit, 12f * unit)
+                    cubicTo(8f * unit, 4f * unit, 16f * unit, 4f * unit, 21f * unit, 12f * unit)
+                    cubicTo(16f * unit, 20f * unit, 8f * unit, 20f * unit, 3f * unit, 12f * unit)
+                    close()
+                }
+                drawPath(outline, color, style = Stroke(stroke))
+                drawCircle(color, 2.5f * unit, Offset(12f * unit, 12f * unit), style = Stroke(stroke))
+                line(3f, 3f, 21f, 21f)
+            }
+            ChatsGlyph.Warning -> {
+                val triangle = Path().apply {
+                    moveTo(12f * unit, 3.5f * unit)
+                    lineTo(21f * unit, 20f * unit)
+                    lineTo(3f * unit, 20f * unit)
+                    close()
+                }
+                drawPath(triangle, color, style = Stroke(stroke))
+                line(12f, 9.5f, 12f, 13.5f)
+                drawCircle(color, unit, Offset(12f * unit, 16.5f * unit))
+            }
+            ChatsGlyph.ShieldCheck -> {
+                val shield = Path().apply {
+                    moveTo(12f * unit, 3f * unit)
+                    lineTo(19f * unit, 6f * unit)
+                    lineTo(19f * unit, 11f * unit)
+                    quadraticTo(19f * unit, 17.5f * unit, 12f * unit, 21f * unit)
+                    quadraticTo(5f * unit, 17.5f * unit, 5f * unit, 11f * unit)
+                    lineTo(5f * unit, 6f * unit)
+                    close()
+                }
+                drawPath(shield, color, style = Stroke(stroke))
+                line(8.8f, 12f, 11f, 14.2f)
+                line(11f, 14.2f, 15.5f, 9.7f)
+            }
+            ChatsGlyph.Settings -> {
+                val outline = Path()
+                repeat(8) { tooth ->
+                    repeat(4) { corner ->
+                        val angle = (tooth + (corner + 0.5) / 4) * Math.PI / 4
+                        val radius = if (corner == 1 || corner == 2) 10f else 8f
+                        val x = (12f + radius * kotlin.math.cos(angle).toFloat()) * unit
+                        val y = (12f + radius * kotlin.math.sin(angle).toFloat()) * unit
+                        if (tooth == 0 && corner == 0) outline.moveTo(x, y) else outline.lineTo(x, y)
+                    }
+                }
+                outline.close()
+                drawPath(outline, color, style = Stroke(stroke))
+                drawCircle(color, 3f * unit, style = Stroke(stroke))
             }
             ChatsGlyph.More -> {
                 for (index in 1..3) {

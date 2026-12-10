@@ -1,4 +1,4 @@
-// Renders a conversation's header, message history, typing indicator, composer, and chat actions.
+// Renders conversation history, the composer, chat actions, and the Contact Info entry points.
 package com.example.sandesh.ui.chats
 
 import android.os.Build
@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -48,10 +49,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
@@ -65,6 +68,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -82,6 +86,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -114,12 +119,15 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.users.BlockResult
 import com.example.sandesh.model.ChatMessage
+import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.MessageReceipt
 import com.example.sandesh.model.ReceiptLevel
 import com.example.sandesh.model.receiptLevel
@@ -203,10 +211,28 @@ internal fun ChatScreen(
     onPrivacyAction: (() -> Unit)? = null,
     conversationActionBusy: Boolean = false,
     contactActionsArchived: Boolean = selection.isArchived,
+    contactInfoAuthorized: () -> Boolean,
 ) {
-    val canShowContactInfo = !history.restricted && (!selection.isLocked || privacyAuthorized) && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
-    var showContactInfo by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
-    var showChatMenu by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
+    val canShowContactInfo = contactInfoAuthorized() && !history.restricted &&
+        (!selection.isLocked || privacyAuthorized) && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
+    var contactInfoOwner by remember(session, canShowContactInfo) {
+        mutableStateOf<ChatSelection?>(null, referentialEqualityPolicy())
+    }
+    var showChatMenu by remember(session, selection, canShowContactInfo) { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    fun openContactInfo() {
+        if (!canShowContactInfo || !contactInfoAuthorized()) return
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+        contactInfoOwner = selection
+    }
+
+    fun closeContactInfo() {
+        if (contactInfoOwner === selection) contactInfoOwner = null
+    }
+
     val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
     var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -221,7 +247,8 @@ internal fun ChatScreen(
     val canChangeBlock = canShowContactInfo && connected && !history.fromCache &&
             blockControl.blocked != null && !blockControl.busy && !composer.sending && !mediaBusy && !actions.busy
     blockControl.pending?.takeIf { canChangeBlock }?.let { desired ->
-        BlockConfirmation(displayName, desired, onCancel = { blockControl.pending = null }, onConfirm = {
+        BlockConfirmation(displayName, desired, onCancel = { blockControl.pending = null }, onConfirm = confirm@{
+            if (blockControl.busy || blockControl.pending != desired) return@confirm
             blockControl.pending = null
             blockControl.busy = true
             blockControl.error = null
@@ -320,17 +347,74 @@ internal fun ChatScreen(
                 ) onLoadOlder()
             }
     }
-    if (showContactInfo && canShowContactInfo) {
-        ContactDetailsDialog(selection.copy(isArchived = contactActionsArchived), contactAlias, session, history, connected, mediaAuthorized,
-            onSaveContactAlias, onDismiss = { showContactInfo = false },
-            onJump = { id -> showContactInfo = false; jumpToMessage(id) },
-            onLoadOlder = onLoadOlder, onRetry = onRetry,
-            actionsEnabled = connected && !history.fromCache && !history.isLoading && !history.isLoadingOlder &&
-                    !conversationActionBusy && !composer.sending && !mediaBusy && !actions.busy && !blockControl.busy,
-            onAction = { request -> showContactInfo = false; onConversationAction(request) },
-            onPrivacy = onPrivacyAction?.let { action -> { showContactInfo = false; action() } },
-            blocked = blockControl.blocked, blockEnabled = canChangeBlock,
-            onBlock = { showContactInfo = false; blockControl.pending = blockControl.blocked != true })
+    val canRunConversationActions = connected && !history.fromCache && !history.isLoading && !history.isLoadingOlder &&
+        !conversationActionBusy && !composer.sending && !mediaBusy && !actions.busy && !blockControl.busy
+    // Block status represents isBlockedByMe; an unknown status must never enable messaging.
+    val blockedByMe = blockControl.blocked == true
+    val canUnblock = blockedByMe && canChangeBlock && !conversationActionBusy
+    val canDeleteBlockedChat = blockedByMe && canShowContactInfo && canRunConversationActions
+    fun requestUnblock() {
+        if (canUnblock) blockControl.pending = false
+    }
+
+    fun requestDeleteBlockedChat() {
+        if (!canDeleteBlockedChat) return
+        val conversation = ConversationSummary(
+            conversationId = selection.conversationId,
+            otherUserId = selection.participantId,
+            otherUserName = selection.participantName,
+            otherUserMobileNumber = selection.participantMobileNumber,
+            lastMessage = null,
+            lastMessageAt = null,
+            lastMessageSenderId = null,
+            unreadCount = 0,
+            isLocked = selection.isLocked,
+            isArchived = contactActionsArchived,
+        )
+        onConversationAction(ConversationActionRequest(conversation, ConversationAction.DeleteForMe, displayName))
+    }
+
+    if (contactInfoOwner === selection && canShowContactInfo) {
+        ContactDetailsPage(
+            selection = selection.copy(isArchived = contactActionsArchived),
+            alias = contactAlias,
+            session = session,
+            history = history,
+            connected = connected,
+            ownsContact = contactInfoAuthorized,
+            authorized = mediaAuthorized,
+            onSave = onSaveContactAlias,
+            onDismiss = ::closeContactInfo,
+            onJump = { id ->
+                closeContactInfo()
+                if (contactInfoAuthorized()) jumpToMessage(id)
+            },
+            onLoadOlder = onLoadOlder,
+            onRetry = onRetry,
+            actionsEnabled = canRunConversationActions,
+            onAction = { request ->
+                closeContactInfo()
+                onConversationAction(request)
+            },
+            onPrivacy = onPrivacyAction?.let { openPrivacy ->
+                {
+                    if (canRunConversationActions && contactInfoAuthorized()) {
+                        closeContactInfo()
+                        openPrivacy()
+                    }
+                }
+            },
+            blocked = blockControl.blocked,
+            blockEnabled = canChangeBlock,
+            onBlock = {
+                if (canChangeBlock && contactInfoAuthorized()) {
+                    blockControl.blocked?.let { blocked ->
+                        closeContactInfo()
+                        blockControl.pending = !blocked
+                    }
+                }
+            },
+        )
     }
     val scheme = MaterialTheme.colorScheme
     val darkTheme = scheme.surface.luminance() < 0.5f
@@ -373,7 +457,8 @@ internal fun ChatScreen(
                                 .clickable(
                                     enabled = canShowContactInfo,
                                     onClickLabel = stringResource(R.string.chat_open_contact_info),
-                                ) { showContactInfo = true },
+                                    onClick = ::openContactInfo,
+                                ),
                         ) {
                             ParticipantAvatar(displayName, darkTheme)
                             Column(modifier = Modifier.padding(start = 8.dp)) {
@@ -413,9 +498,10 @@ internal fun ChatScreen(
                     actions = {
                         if (canShowContactInfo) Box {
                             val optionsLabel = stringResource(R.string.chat_options)
+                            val anchorSize = 48.dp
                             IconButton(
                                 onClick = { showChatMenu = true },
-                                modifier = Modifier.size(48.dp).semantics { contentDescription = optionsLabel },
+                                modifier = Modifier.size(anchorSize).semantics { contentDescription = optionsLabel },
                             ) {
                                 Canvas(Modifier.size(24.dp)) {
                                     for (dot in -1..1) {
@@ -427,10 +513,48 @@ internal fun ChatScreen(
                                     }
                                 }
                             }
-                            DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
-                                DropdownMenuItem(text = { Text("Contact info") }, onClick = { showChatMenu = false; showContactInfo = true })
-                                DropdownMenuItem(text = { Text(if (blockControl.blocked == true) "Unblock user" else "Block user") },
-                                    enabled = canChangeBlock, onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false })
+                            val density = LocalDensity.current
+                            val windowWidth = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
+                            val preferredWidth = 192.dp * density.fontScale.coerceIn(1f, 1.35f)
+                            val menuWidth = minOf(preferredWidth, (windowWidth - 16.dp).coerceAtLeast(anchorSize))
+                            val itemPadding = PaddingValues(horizontal = 12.dp)
+                            val unblock = blockControl.blocked == true
+                            val blockActionColor = if (unblock) onlineColor else scheme.error
+                            DropdownMenu(
+                                expanded = showChatMenu,
+                                onDismissRequest = { showChatMenu = false },
+                                // Align the trailing edges in both layout directions.
+                                offset = DpOffset(x = anchorSize - menuWidth, y = 0.dp),
+                                modifier = Modifier.width(menuWidth),
+                                shape = RoundedCornerShape(16.dp),
+                                containerColor = if (darkTheme) ChatsCharcoal else Color.White,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 4.dp,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.contact_info_title)) },
+                                    leadingIcon = { ChatsIcon(ChatsGlyph.User) },
+                                    colors = MenuDefaults.itemColors(
+                                        textColor = headerContentColor,
+                                        leadingIconColor = onlineColor,
+                                    ),
+                                    contentPadding = itemPadding,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { showChatMenu = false; openContactInfo() },
+                                )
+                                HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = scheme.outlineVariant)
+                                DropdownMenuItem(
+                                    text = { Text(if (unblock) "Unblock user" else "Block user") },
+                                    leadingIcon = { ChatsIcon(if (unblock) ChatsGlyph.Unlock else ChatsGlyph.Blocked) },
+                                    colors = MenuDefaults.itemColors(
+                                        textColor = blockActionColor,
+                                        leadingIconColor = blockActionColor,
+                                    ),
+                                    contentPadding = itemPadding,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    enabled = canChangeBlock,
+                                    onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false },
+                                )
                             }
                         }
                     },
@@ -475,9 +599,15 @@ internal fun ChatScreen(
         bottomBar = {
             if (!history.restricted && (!selection.isLocked || privacyAuthorized)) {
                 if (!blockControl.canCompose) {
-                    BlockedComposer(blockControl, connected && !history.fromCache, onUnblock = {
-                        if (canChangeBlock) blockControl.pending = false
-                    })
+                    BlockedComposer(
+                        control = blockControl,
+                        connected = connected && !history.fromCache,
+                        darkTheme = darkTheme,
+                        canDelete = canDeleteBlockedChat,
+                        canUnblock = canUnblock,
+                        onDelete = ::requestDeleteBlockedChat,
+                        onUnblock = ::requestUnblock,
+                    )
                 } else Column(Modifier.background(messageAreaColor)) {
                     locationSend?.let { state ->
                         val canRetryLocation = connected && !history.fromCache && history.loadedPage > 0 &&
@@ -646,7 +776,14 @@ internal fun ChatScreen(
                     modifier = Modifier.fillMaxSize().padding(bottom = footerSpace),
                     contentAlignment = Alignment.Center,
                 ) {
-                    ChatStatus(message = stringResource(R.string.chat_empty), action = null)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        ChatStatus(message = stringResource(R.string.chat_empty), action = null)
+                        if (blockedByMe && (!selection.isLocked || privacyAuthorized)) {
+                            BlockedChatEvent(
+                                blockControl.blockedAt, null, darkTheme, canUnblock, ::requestUnblock,
+                            )
+                        }
+                    }
                 }
                 else -> {
                     val currentUserId = session.userId
@@ -726,6 +863,12 @@ internal fun ChatScreen(
                                     ({ jumpToMessage(replyId) })
                                 },
                             )
+                            // Keep the block event with the latest item without adding a history index or message.
+                            if (index == history.messages.lastIndex && blockedByMe && (!selection.isLocked || privacyAuthorized)) {
+                                BlockedChatEvent(
+                                    blockControl.blockedAt, date, darkTheme, canUnblock, ::requestUnblock,
+                                )
+                            }
                         }
                     }
                 }
@@ -773,22 +916,62 @@ internal fun ChatScreen(
 }
 
 @Composable
-private fun ParticipantAvatar(name: String, darkTheme: Boolean) {
+internal fun ParticipantAvatar(
+    name: String,
+    darkTheme: Boolean,
+    lightContentColor: Color = ChatsCharcoal,
+    large: Boolean = false,
+) {
     val initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
     val scheme = MaterialTheme.colorScheme
+    val background = when {
+        !darkTheme -> ChatsMint
+        large -> scheme.surfaceContainerHighest
+        else -> scheme.primaryContainer
+    }
+    val foreground = when {
+        !darkTheme -> lightContentColor
+        large -> ChatsDarkAccent
+        else -> scheme.onPrimaryContainer
+    }
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(if (large) 104.dp else 40.dp)
             .clearAndSetSemantics { }
             .clip(CircleShape)
-            .background(if (darkTheme) scheme.primaryContainer else ChatsMint),
+            .background(background),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = initial,
-            color = if (darkTheme) scheme.onPrimaryContainer else ChatsCharcoal,
-            style = MaterialTheme.typography.titleMedium,
+            color = foreground,
+            style = if (large) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun BlockedChatEvent(
+    blockedAt: String?,
+    precedingDateLabel: String?,
+    darkTheme: Boolean,
+    enabled: Boolean,
+    onUnblock: () -> Unit,
+) {
+    val blockedDate = remember(blockedAt) { blockedAt?.let { parseServerDate(it) } }
+    if (blockedDate != null) {
+        val label = messageDateLabel(blockedDate)
+        if (label != precedingDateLabel) DateSeparator(label, darkTheme)
+    }
+    BlockedChatNotice(darkTheme, enabled, onUnblock)
+    if (blockedDate != null) {
+        Text(
+            text = messageTimeLabel(blockedDate),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+            textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 }
@@ -1763,8 +1946,10 @@ private fun parseServerDate(value: String, offsetlessTimeZoneId: String = "UTC")
     }.getOrNull()
 }
 
-private fun messageDateLabel(value: String): String {
-    val date = parseServerDate(value) ?: return value.take(10)
+private fun messageDateLabel(value: String): String =
+    parseServerDate(value)?.let(::messageDateLabel) ?: value.take(10)
+
+private fun messageDateLabel(date: Date): String {
     val day = SimpleDateFormat("yyyy-MM-dd", Locale.US)
     val today = java.util.Calendar.getInstance()
     if (day.format(date) == day.format(today.time)) return "Today"
@@ -1773,7 +1958,8 @@ private fun messageDateLabel(value: String): String {
     return DateFormat.getDateInstance(DateFormat.LONG).format(date)
 }
 
-private fun messageTimeLabel(value: String): String {
-    val date = parseServerDate(value) ?: return ""
-    return DateFormat.getTimeInstance(DateFormat.SHORT).format(date)
-}
+private fun messageTimeLabel(value: String): String =
+    parseServerDate(value)?.let(::messageTimeLabel).orEmpty()
+
+private fun messageTimeLabel(date: Date): String =
+    DateFormat.getTimeInstance(DateFormat.SHORT).format(date)
