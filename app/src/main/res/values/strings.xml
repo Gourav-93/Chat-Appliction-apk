@@ -1,4 +1,4 @@
-<!-- English copy for Sandesh authentication and chat screens. -->
+<!-- English string resources for Sandesh authentication, chats, and contact screens. -->
 <resources>
     <string name="app_name">Sandesh</string>
     <string name="login_phone_number_title">Enter your number</string>
@@ -83,6 +83,20 @@
     <string name="chat_back">Back</string>
     <string name="chat_options">Chat options</string>
     <string name="chat_open_contact_info">Open contact info</string>
+    <string name="contact_info_title">Contact info</string>
+    <string name="contact_info_options">Contact info options</string>
+    <string name="contact_info_search">Search</string>
+    <string name="contact_info_edit_name">Edit contact name</string>
+    <string name="contact_info_shared">Media, links and docs</string>
+    <string name="contact_info_shared_count">%1$d</string>
+    <string name="contact_info_shared_partial_count">%1$d+</string>
+    <string name="contact_info_archive">Archive chat</string>
+    <string name="contact_info_lock">Chat lock</string>
+    <string name="contact_info_remove_lock">Remove chat lock</string>
+    <string name="contact_info_block">Block %1$s</string>
+    <string name="contact_info_unblock">Unblock %1$s</string>
+    <string name="contact_info_block_contact">Block contact</string>
+    <string name="contact_info_delete">Delete chat for me</string>
     <string name="chat_participant_typing">%1$s is typing</string>
     <string name="chat_restricted">This conversation requires privacy access that is not available.</string>
     <string name="chat_empty">No messages yet.</string>
@@ -193,7 +207,6 @@
     <string name="chats_search_locked">Search locked chats</string>
     <string name="chats_back_from_locked">Back to chats</string>
     <string name="chats_clear_search">Clear search</string>
-    <string name="chats_search_scope">Searching loaded chats only.</string>
     <string name="chats_search_more">Search more chats</string>
     <string name="chats_account_menu">Account and settings</string>
     <string name="chats_account_fallback">User</string>
@@ -244,12 +257,27 @@
     <string name="privacy_reset_code">Reset secret code</string>
     <string name="privacy_reset_code_title">Reset secret code?</string>
     <string name="privacy_reset_code_description">Your Secret Code will be removed. If you have locked chats, their folder will be visible again.</string>
-    <string name="privacy_reset_code_scope_title">Outside this reset</string>
-    <string name="privacy_reset_code_scope">Privacy PIN\nIndividual chat locks\nMessage history</string>
+    <string name="privacy_remove_lock_title">Remove chat lock</string>
+    <string name="privacy_remove_hidden_lock_description">To remove this chat lock, first turn off Hide locked chats in Chat lock settings.</string>
+    <string name="privacy_remove_hidden_lock_note">Your chats will remain locked until you remove their chat lock.</string>
+    <string name="privacy_go_to_settings">Go to settings</string>
+    <string name="privacy_reset_code_note_title">Note</string>
+    <string name="privacy_reset_code_note">Your Privacy PIN, chat locks and message history will remain unchanged.</string>
     <string name="privacy_continue_to_pin">Continue to PIN verification</string>
     <string name="privacy_verify_pin_title">Verify your Privacy PIN</string>
     <string name="privacy_verify_pin_description">Enter your existing PIN to reset your Secret Code.</string>
     <string name="privacy_pin_label">Privacy PIN</string>
+    <string name="privacy_lock_chat_title">Lock chat</string>
+    <string name="privacy_lock_chat_description">Enter your Privacy PIN to lock this conversation.</string>
+    <string name="confirm_clear_messages_title">Clear messages?</string>
+    <string name="confirm_clear_messages_action">Clear messages</string>
+    <string name="confirm_clear_messages_description">Clear existing messages from your view. The other participant\'s chat won\'t be affected.</string>
+    <string name="confirm_delete_chat_title">Delete chat for me?</string>
+    <string name="confirm_delete_chat_description">Remove this conversation and its existing history from your chat list. The other participant\'s chat won\'t be affected.</string>
+    <string name="confirm_clear_media_title">Clear media?</string>
+    <string name="confirm_clear_media_action">Clear media</string>
+    <string name="confirm_clear_media_description">Clear existing media from your view. Other messages remain according to the server\'s rules.</string>
+    <string name="confirm_conversation_irreversible">This cannot be undone.</string>
     <string name="privacy_unlock_title">Unlock Locked Chats</string>
     <string name="privacy_unlock_description">Enter your Privacy PIN to access your locked conversations.</string>
     <string name="privacy_unlock_action">Unlock</string>
@@ -277,7 +305,7 @@
     <string name="chats_archive_cancel">Cancel</string>
     <string name="chats_archive_confirm">Confirm</string>
     <string name="chats_empty">No conversations yet.</string>
-    <string name="chats_no_matches">No matching chats in the loaded results.</string>
+    <string name="chats_no_matches">No chats found</string>
     <string name="chats_open_conversation">Open chat with %1$s</string>
     <string name="chats_unread_over_limit">More than 99 unread messages</string>
     <plurals name="chats_unread_messages">
