@@ -353,19 +353,27 @@ private fun AuthenticationContent(
             val protecting = privacy.grant != null || privacy.prompt != null || privacy.showSettings
             LaunchedEffect(protecting) { latestProtection(protecting) }
             LaunchedEffect(state.session, privacy.reload, contentRevision.sensitiveVersion, foreground, signalRState) {
+                val requestedReload = privacy.reload
+                fun ownsRefresh(): Boolean =
+                    (sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === state.session &&
+                        privacy.reload == requestedReload &&
+                        sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+
                 try {
                     val settings = PrivacyClient.settings(state.session)
-                    val current = sendOtp.authenticationState as? AuthenticationState.Authenticated
-                    if (current?.session === state.session &&
-                        sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
-                    ) {
+                    if (ownsRefresh()) {
                         privacy.settings = settings
+                        privacy.finishSettingsRefresh(failed = false)
                         dashboardState.archiveAvailability.applySections(settings.hasArchivedChats)
                     }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (failure: PrivacyFailure) {
+                    if (failure.status == 401) sendOtp.onConversationUnauthorized(state.session)
+                    if (ownsRefresh()) privacy.finishSettingsRefresh(failed = true)
+                } catch (_: Exception) {
+                    if (ownsRefresh()) privacy.finishSettingsRefresh(failed = true)
                 }
-                catch (cancel: CancellationException) { throw cancel }
-                catch (failure: PrivacyFailure) { if (failure.status == 401) sendOtp.onConversationUnauthorized(state.session) }
-                catch (_: Exception) { /* Keep public chat usable offline. */ }
             }
             var priorSensitive by remember(state.session) { mutableStateOf(contentRevision.sensitiveVersion) }
             LaunchedEffect(contentRevision.sensitiveVersion) {
@@ -772,7 +780,7 @@ private fun AuthenticationContent(
                 }
             }
 
-            PrivacyDialogs(state.session, privacy, sendOtp, onGrant = { acceptGrant(it) }, onExit = { exitPrivacy() })
+            PrivacyDialogs(state.session, privacy, sendOtp, foreground, onGrant = { acceptGrant(it) }, onExit = { exitPrivacy() })
             if (showLogoutConfirmation && !showNewChat && selectedChat == null) {
                 LogoutConfirmationDialog(
                     darkTheme = darkTheme,
