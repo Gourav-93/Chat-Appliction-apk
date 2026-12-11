@@ -59,6 +59,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -1118,15 +1119,16 @@ internal fun ChatListScreen(
                     }
 
                     connectionStatus?.let { item("connection") { ChatsNotice(stringResource(it)) } }
-                    if (searching) {
-                        item("search_scope") { ChatsNotice(stringResource(R.string.chats_search_scope)) }
-                    }
                     if (pages.isEmpty() && activeLoad != null) {
                         item("initial_loading") { ChatsLoading(stringResource(R.string.chats_loading)) }
-                    } else if ((!searchOpen || searching) && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
+                    } else if (searching && filtered.isEmpty() && activeLoad == null && !loadQueued &&
+                        visibleFailure == null && !fromCache && hasAppliedRefresh(stamp) && ownsSection() &&
+                        !(candidate?.valid() == true && canVerifySecret())
+                    ) {
+                        item("search_empty") { ChatsSearchEmpty(darkTheme, accent) }
+                    } else if (!searchOpen && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
                         item("empty") {
                             ChatsNotice(when {
-                                searching -> stringResource(R.string.chats_no_matches)
                                 archivedSection -> stringResource(R.string.chats_archived_empty)
                                 section == ConversationSection.Locked -> "No locked chats."
                                 else -> stringResource(R.string.chats_empty)
@@ -1541,6 +1543,32 @@ private fun ChatsSearchHeader(
 }
 
 @Composable
+private fun ChatsSearchEmpty(darkTheme: Boolean, accent: Color) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 24.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Surface(
+            modifier = Modifier.size(64.dp),
+            shape = CircleShape,
+            color = if (darkTheme) scheme.surfaceContainerHighest else ChatsMint,
+            contentColor = accent,
+        ) {
+            Box(contentAlignment = Alignment.Center) { ChatsIcon(ChatsGlyph.Search) }
+        }
+        Text(
+            stringResource(R.string.chats_no_matches),
+            modifier = Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+@Composable
 private fun ChatsNotice(message: String) {
     Text(
         message,
@@ -1738,7 +1766,7 @@ private fun chatsTimestamp(raw: String?, window: ChatsDayWindow): String? {
 
 internal enum class ChatsGlyph {
     Search, Back, Close, Compose, Archive, Unarchive, Lock, Unlock, ClearMessages, ClearMedia, Delete, More,
-    UserSearch, Chat, Settings, Blocked, BlockedUser,
+    User, UserSearch, Chat, Settings, Blocked, BlockedUser, ShieldCheck, Warning, EyeOff,
 }
 
 @Composable
@@ -1853,6 +1881,14 @@ internal fun ChatsIcon(glyph: ChatsGlyph) {
                 line(10f, 10f, 10f, 17f)
                 line(14f, 10f, 14f, 17f)
             }
+            ChatsGlyph.User -> {
+                drawCircle(color, 3.5f * unit, Offset(12f * unit, 7f * unit), style = Stroke(stroke))
+                drawArc(
+                    color, 180f, 180f, false,
+                    Offset(5f * unit, 13f * unit), Size(14f * unit, 14f * unit),
+                    style = Stroke(stroke, cap = StrokeCap.Round),
+                )
+            }
             ChatsGlyph.UserSearch -> {
                 drawCircle(color, 3f * unit, Offset(8f * unit, 6f * unit), style = Stroke(stroke))
                 drawArc(
@@ -1889,6 +1925,42 @@ internal fun ChatsIcon(glyph: ChatsGlyph) {
                 )
                 drawCircle(color, 4f * unit, Offset(17.5f * unit, 17f * unit), style = Stroke(stroke))
                 line(14.7f, 14.2f, 20.3f, 19.8f)
+            }
+            ChatsGlyph.EyeOff -> {
+                val outline = Path().apply {
+                    moveTo(3f * unit, 12f * unit)
+                    cubicTo(8f * unit, 4f * unit, 16f * unit, 4f * unit, 21f * unit, 12f * unit)
+                    cubicTo(16f * unit, 20f * unit, 8f * unit, 20f * unit, 3f * unit, 12f * unit)
+                    close()
+                }
+                drawPath(outline, color, style = Stroke(stroke))
+                drawCircle(color, 2.5f * unit, Offset(12f * unit, 12f * unit), style = Stroke(stroke))
+                line(3f, 3f, 21f, 21f)
+            }
+            ChatsGlyph.Warning -> {
+                val triangle = Path().apply {
+                    moveTo(12f * unit, 3.5f * unit)
+                    lineTo(21f * unit, 20f * unit)
+                    lineTo(3f * unit, 20f * unit)
+                    close()
+                }
+                drawPath(triangle, color, style = Stroke(stroke))
+                line(12f, 9.5f, 12f, 13.5f)
+                drawCircle(color, unit, Offset(12f * unit, 16.5f * unit))
+            }
+            ChatsGlyph.ShieldCheck -> {
+                val shield = Path().apply {
+                    moveTo(12f * unit, 3f * unit)
+                    lineTo(19f * unit, 6f * unit)
+                    lineTo(19f * unit, 11f * unit)
+                    quadraticTo(19f * unit, 17.5f * unit, 12f * unit, 21f * unit)
+                    quadraticTo(5f * unit, 17.5f * unit, 5f * unit, 11f * unit)
+                    lineTo(5f * unit, 6f * unit)
+                    close()
+                }
+                drawPath(shield, color, style = Stroke(stroke))
+                line(8.8f, 12f, 11f, 14.2f)
+                line(11f, 14.2f, 15.5f, 9.7f)
             }
             ChatsGlyph.Settings -> {
                 val outline = Path()

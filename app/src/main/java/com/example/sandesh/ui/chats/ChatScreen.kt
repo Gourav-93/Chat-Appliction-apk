@@ -1,4 +1,4 @@
-// Renders a conversation's header, message history, typing indicator, composer, and chat actions.
+// Renders conversation history, the composer, chat actions, and the Contact Info entry points.
 package com.example.sandesh.ui.chats
 
 import android.os.Build
@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -48,10 +49,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
@@ -65,6 +68,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -82,6 +86,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -114,6 +119,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.example.sandesh.R
@@ -205,10 +211,28 @@ internal fun ChatScreen(
     onPrivacyAction: (() -> Unit)? = null,
     conversationActionBusy: Boolean = false,
     contactActionsArchived: Boolean = selection.isArchived,
+    contactInfoAuthorized: () -> Boolean,
 ) {
-    val canShowContactInfo = !history.restricted && (!selection.isLocked || privacyAuthorized) && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
-    var showContactInfo by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
-    var showChatMenu by remember(session, selection.conversationId, canShowContactInfo) { mutableStateOf(false) }
+    val canShowContactInfo = contactInfoAuthorized() && !history.restricted &&
+        (!selection.isLocked || privacyAuthorized) && !history.isLoading && (history.loadedPage > 0 || history.fromCache)
+    var contactInfoOwner by remember(session, canShowContactInfo) {
+        mutableStateOf<ChatSelection?>(null, referentialEqualityPolicy())
+    }
+    var showChatMenu by remember(session, selection, canShowContactInfo) { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    fun openContactInfo() {
+        if (!canShowContactInfo || !contactInfoAuthorized()) return
+        focusManager.clearFocus(force = true)
+        keyboard?.hide()
+        contactInfoOwner = selection
+    }
+
+    fun closeContactInfo() {
+        if (contactInfoOwner === selection) contactInfoOwner = null
+    }
+
     val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
     var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -350,16 +374,47 @@ internal fun ChatScreen(
         onConversationAction(ConversationActionRequest(conversation, ConversationAction.DeleteForMe, displayName))
     }
 
-    if (showContactInfo && canShowContactInfo) {
-        ContactDetailsDialog(selection.copy(isArchived = contactActionsArchived), contactAlias, session, history, connected, mediaAuthorized,
-            onSaveContactAlias, onDismiss = { showContactInfo = false },
-            onJump = { id -> showContactInfo = false; jumpToMessage(id) },
-            onLoadOlder = onLoadOlder, onRetry = onRetry,
+    if (contactInfoOwner === selection && canShowContactInfo) {
+        ContactDetailsPage(
+            selection = selection.copy(isArchived = contactActionsArchived),
+            alias = contactAlias,
+            session = session,
+            history = history,
+            connected = connected,
+            ownsContact = contactInfoAuthorized,
+            authorized = mediaAuthorized,
+            onSave = onSaveContactAlias,
+            onDismiss = ::closeContactInfo,
+            onJump = { id ->
+                closeContactInfo()
+                if (contactInfoAuthorized()) jumpToMessage(id)
+            },
+            onLoadOlder = onLoadOlder,
+            onRetry = onRetry,
             actionsEnabled = canRunConversationActions,
-            onAction = { request -> showContactInfo = false; onConversationAction(request) },
-            onPrivacy = onPrivacyAction?.let { action -> { showContactInfo = false; action() } },
-            blocked = blockControl.blocked, blockEnabled = canChangeBlock,
-            onBlock = { showContactInfo = false; blockControl.pending = blockControl.blocked != true })
+            onAction = { request ->
+                closeContactInfo()
+                onConversationAction(request)
+            },
+            onPrivacy = onPrivacyAction?.let { openPrivacy ->
+                {
+                    if (canRunConversationActions && contactInfoAuthorized()) {
+                        closeContactInfo()
+                        openPrivacy()
+                    }
+                }
+            },
+            blocked = blockControl.blocked,
+            blockEnabled = canChangeBlock,
+            onBlock = {
+                if (canChangeBlock && contactInfoAuthorized()) {
+                    blockControl.blocked?.let { blocked ->
+                        closeContactInfo()
+                        blockControl.pending = !blocked
+                    }
+                }
+            },
+        )
     }
     val scheme = MaterialTheme.colorScheme
     val darkTheme = scheme.surface.luminance() < 0.5f
@@ -402,7 +457,8 @@ internal fun ChatScreen(
                                 .clickable(
                                     enabled = canShowContactInfo,
                                     onClickLabel = stringResource(R.string.chat_open_contact_info),
-                                ) { showContactInfo = true },
+                                    onClick = ::openContactInfo,
+                                ),
                         ) {
                             ParticipantAvatar(displayName, darkTheme)
                             Column(modifier = Modifier.padding(start = 8.dp)) {
@@ -442,9 +498,10 @@ internal fun ChatScreen(
                     actions = {
                         if (canShowContactInfo) Box {
                             val optionsLabel = stringResource(R.string.chat_options)
+                            val anchorSize = 48.dp
                             IconButton(
                                 onClick = { showChatMenu = true },
-                                modifier = Modifier.size(48.dp).semantics { contentDescription = optionsLabel },
+                                modifier = Modifier.size(anchorSize).semantics { contentDescription = optionsLabel },
                             ) {
                                 Canvas(Modifier.size(24.dp)) {
                                     for (dot in -1..1) {
@@ -456,10 +513,48 @@ internal fun ChatScreen(
                                     }
                                 }
                             }
-                            DropdownMenu(expanded = showChatMenu, onDismissRequest = { showChatMenu = false }) {
-                                DropdownMenuItem(text = { Text("Contact info") }, onClick = { showChatMenu = false; showContactInfo = true })
-                                DropdownMenuItem(text = { Text(if (blockControl.blocked == true) "Unblock user" else "Block user") },
-                                    enabled = canChangeBlock, onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false })
+                            val density = LocalDensity.current
+                            val windowWidth = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
+                            val preferredWidth = 192.dp * density.fontScale.coerceIn(1f, 1.35f)
+                            val menuWidth = minOf(preferredWidth, (windowWidth - 16.dp).coerceAtLeast(anchorSize))
+                            val itemPadding = PaddingValues(horizontal = 12.dp)
+                            val unblock = blockControl.blocked == true
+                            val blockActionColor = if (unblock) onlineColor else scheme.error
+                            DropdownMenu(
+                                expanded = showChatMenu,
+                                onDismissRequest = { showChatMenu = false },
+                                // Align the trailing edges in both layout directions.
+                                offset = DpOffset(x = anchorSize - menuWidth, y = 0.dp),
+                                modifier = Modifier.width(menuWidth),
+                                shape = RoundedCornerShape(16.dp),
+                                containerColor = if (darkTheme) ChatsCharcoal else Color.White,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 4.dp,
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.contact_info_title)) },
+                                    leadingIcon = { ChatsIcon(ChatsGlyph.User) },
+                                    colors = MenuDefaults.itemColors(
+                                        textColor = headerContentColor,
+                                        leadingIconColor = onlineColor,
+                                    ),
+                                    contentPadding = itemPadding,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    onClick = { showChatMenu = false; openContactInfo() },
+                                )
+                                HorizontalDivider(Modifier.padding(horizontal = 12.dp), color = scheme.outlineVariant)
+                                DropdownMenuItem(
+                                    text = { Text(if (unblock) "Unblock user" else "Block user") },
+                                    leadingIcon = { ChatsIcon(if (unblock) ChatsGlyph.Unlock else ChatsGlyph.Blocked) },
+                                    colors = MenuDefaults.itemColors(
+                                        textColor = blockActionColor,
+                                        leadingIconColor = blockActionColor,
+                                    ),
+                                    contentPadding = itemPadding,
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    enabled = canChangeBlock,
+                                    onClick = { showChatMenu = false; blockControl.pending = blockControl.blocked == false },
+                                )
                             }
                         }
                     },
@@ -821,21 +916,36 @@ internal fun ChatScreen(
 }
 
 @Composable
-internal fun ParticipantAvatar(name: String, darkTheme: Boolean, lightContentColor: Color = ChatsCharcoal) {
+internal fun ParticipantAvatar(
+    name: String,
+    darkTheme: Boolean,
+    lightContentColor: Color = ChatsCharcoal,
+    large: Boolean = false,
+) {
     val initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
     val scheme = MaterialTheme.colorScheme
+    val background = when {
+        !darkTheme -> ChatsMint
+        large -> scheme.surfaceContainerHighest
+        else -> scheme.primaryContainer
+    }
+    val foreground = when {
+        !darkTheme -> lightContentColor
+        large -> ChatsDarkAccent
+        else -> scheme.onPrimaryContainer
+    }
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(if (large) 104.dp else 40.dp)
             .clearAndSetSemantics { }
             .clip(CircleShape)
-            .background(if (darkTheme) scheme.primaryContainer else ChatsMint),
+            .background(background),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = initial,
-            color = if (darkTheme) scheme.onPrimaryContainer else lightContentColor,
-            style = MaterialTheme.typography.titleMedium,
+            color = foreground,
+            style = if (large) MaterialTheme.typography.headlineLarge else MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
         )
     }

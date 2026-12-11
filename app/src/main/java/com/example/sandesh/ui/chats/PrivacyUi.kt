@@ -35,8 +35,10 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.privacy.*
 import com.example.sandesh.ui.auth.SendOtpViewModel
+import com.example.sandesh.ui.auth.SendOtpViewModel.AuthenticationState
 import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsMint
@@ -51,11 +53,14 @@ internal enum class PrivacyOperation(val title: String) {
     Hide("Hide Locked Chats"), Show("Show Locked Chats"), Disable("Turn off Secret Code")
 }
 internal data class PrivacyPrompt(val operation: PrivacyOperation, val conversationId: Int? = null)
+internal enum class HiddenRemovalReturn { Settings, Refreshing, Unlock }
+
 internal class PrivacyUiState {
     var settings by mutableStateOf<PrivacySettings?>(null)
     var grant by mutableStateOf<PrivacyGrant?>(null)
     var prompt by mutableStateOf<PrivacyPrompt?>(null)
     var showSettings by mutableStateOf(false)
+    var hiddenRemovalReturn by mutableStateOf<HiddenRemovalReturn?>(null)
     var busy by mutableStateOf(false)
     private data class Notice(val message: String, val isSuccess: Boolean)
 
@@ -84,6 +89,15 @@ internal class PrivacyUiState {
 
     fun ask(operation: PrivacyOperation, id: Int? = null) { prompt = PrivacyPrompt(operation, id) }
 
+    fun cancelHiddenRemovalReturn(closeSettings: Boolean) {
+        if (hiddenRemovalReturn == null) return
+        hiddenRemovalReturn = null
+        if (prompt?.operation == PrivacyOperation.Show || prompt?.operation == PrivacyOperation.Unlock) {
+            prompt = null
+        }
+        if (closeSettings) showSettings = false
+    }
+
     fun updateSuccessNotice(operation: PrivacyOperation) {
         when (operation) {
             PrivacyOperation.Unlock -> notice = null
@@ -102,10 +116,31 @@ internal class PrivacyUiState {
 private enum class ChatLockPage { Settings, HideIntro, Create, Confirm }
 
 @Composable
-internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendOtp: SendOtpViewModel,
-                            foreground: Boolean, onGrant: suspend (PrivacyGrant) -> Boolean, onExit: () -> Unit) {
+internal fun PrivacyDialogs(
+    session: SessionRecord,
+    state: PrivacyUiState,
+    sendOtp: SendOtpViewModel,
+    foreground: Boolean,
+    settingsConfirmed: () -> Boolean,
+    onGrant: suspend (PrivacyGrant, () -> Boolean) -> Boolean,
+    onExit: (returningAfterShow: Boolean) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
+    val latestForeground by rememberUpdatedState(foreground)
+    val latestSettingsConfirmed by rememberUpdatedState(settingsConfirmed)
+
+    fun ownsGuidance(): Boolean =
+        latestForeground && sendOtp.signalRState.value == SessionSignalRConnectionState.Connected &&
+            (sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === session
+
+    fun ownsLockedAccess(): Boolean =
+        ownsGuidance() && PrivacyMemory.get(session)?.let { it === state.grant } == true
+
+    fun confirmedHideSetting(): Boolean? =
+        state.settings?.hideLockedChats?.takeIf {
+            latestSettingsConfirmed() && !state.refreshingSettings && !state.settingsRefreshFailed
+        }
     var page by remember(session) { mutableStateOf(ChatLockPage.Settings) }
     var draft by remember(session) { mutableStateOf("") }
     var confirmation by remember(session) { mutableStateOf("") }
@@ -131,6 +166,7 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
         page = when (page) {
             ChatLockPage.Settings -> {
                 clearDraft()
+                state.cancelHiddenRemovalReturn(closeSettings = true)
                 state.showSettings = false
                 ChatLockPage.Settings
             }
@@ -153,6 +189,22 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
     }
 
     val grant = state.grant
+    val confirmedHide = confirmedHideSetting()
+    LaunchedEffect(state.hiddenRemovalReturn, state.showSettings, state.busy, confirmedHide) {
+        if (state.hiddenRemovalReturn != HiddenRemovalReturn.Refreshing || state.busy || confirmedHide == null) {
+            return@LaunchedEffect
+        }
+        if (!state.showSettings || !ownsGuidance()) {
+            state.cancelHiddenRemovalReturn(closeSettings = true)
+        } else if (!confirmedHide) {
+            // Show retires the original grant. Only the normal PIN unlock can reopen the list.
+            state.hiddenRemovalReturn = HiddenRemovalReturn.Unlock
+            state.ask(PrivacyOperation.Unlock)
+        } else {
+            state.cancelHiddenRemovalReturn(closeSettings = false)
+        }
+    }
+
     LaunchedEffect(foreground, grant, state.showSettings, page) {
         if (!state.showSettings || !foreground || (draftRequiresGrant && grant?.valid() != true)) {
             if (state.showSettings && (!foreground || draftRequiresGrant)) state.prompt = null
@@ -179,7 +231,12 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                 val settings = state.settings
                 if (!state.busy && !state.refreshingSettings && !state.settingsRefreshFailed && settings?.pinConfigured == true) {
                     if (settings.secretCodeConfigured) {
-                        state.ask(if (settings.hideLockedChats) PrivacyOperation.Show else PrivacyOperation.Hide)
+                        if (state.hiddenRemovalReturn == null ||
+                            (state.hiddenRemovalReturn == HiddenRemovalReturn.Settings &&
+                                confirmedHideSetting() == true && ownsLockedAccess())
+                        ) {
+                            state.ask(if (settings.hideLockedChats) PrivacyOperation.Show else PrivacyOperation.Hide)
+                        }
                     } else {
                         hideOnSave = true
                         draftRequiresGrant = state.grant != null
@@ -190,8 +247,10 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
             onSecretCode = {
                 val settings = state.settings
                 if (!state.busy && !state.refreshingSettings && !state.settingsRefreshFailed && settings?.pinConfigured == true) {
-                    if (settings.secretCodeConfigured) showCodeOptions = true
-                    else {
+                    if (settings.secretCodeConfigured) {
+                        state.cancelHiddenRemovalReturn(closeSettings = false)
+                        showCodeOptions = true
+                    } else {
                         hideOnSave = false
                         draftRequiresGrant = state.grant != null
                         page = ChatLockPage.Create
@@ -248,8 +307,28 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
             var error by remember { mutableStateOf<String?>(null) }
             val op = prompt.operation
             val creatingCode = op == PrivacyOperation.Code && state.showSettings && page == ChatLockPage.Confirm
+
+            fun dismissPrompt() {
+                if (state.busy) return
+                if (op == PrivacyOperation.Show || op == PrivacyOperation.Unlock) {
+                    state.cancelHiddenRemovalReturn(closeSettings = false)
+                }
+                state.prompt = null
+            }
+
             val submitPrivacyOperation: () -> Unit = submit@{
-                if (state.busy) return@submit
+                if (state.busy || state.prompt !== prompt) return@submit
+                if (op == PrivacyOperation.Remove && confirmedHideSetting() != false) return@submit
+                val guidedShow = op == PrivacyOperation.Show &&
+                    state.hiddenRemovalReturn == HiddenRemovalReturn.Settings
+                val guidedUnlock = op == PrivacyOperation.Unlock &&
+                    state.hiddenRemovalReturn == HiddenRemovalReturn.Unlock
+                fun canFinishGuidedUnlock(): Boolean =
+                    state.hiddenRemovalReturn == HiddenRemovalReturn.Unlock &&
+                        state.prompt === prompt && state.showSettings && ownsGuidance()
+
+                if (guidedShow && (!ownsLockedAccess() || confirmedHideSetting() != true)) return@submit
+                if (guidedUnlock && !canFinishGuidedUnlock()) return@submit
                 if (creatingCode && (!foreground || (draftRequiresGrant && state.grant?.valid() != true))) return@submit
                 val pinOk = pin.length == 4
                 if ((op != PrivacyOperation.Setup && op != PrivacyOperation.Remove && !pinOk) ||
@@ -279,7 +358,10 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                             PrivacyOperation.Change -> PrivacyClient.request(session, "POST", "$prefix/pin/change", body("currentPin" to pin, "newPin" to newPin, "confirmPin" to confirm))
                             PrivacyOperation.Unlock -> {
                                 val grant = PrivacyClient.grant(requireNotNull(PrivacyClient.request(session, "POST", "$prefix/locked-list-access", body("pin" to pin))))
-                                if (!onGrant(grant)) throw IllegalStateException("Live connection unavailable. Try again.")
+                                if (!onGrant(grant) { !guidedUnlock || canFinishGuidedUnlock() }) {
+                                    throw IllegalStateException("Live connection unavailable. Try again.")
+                                }
+                                if (guidedUnlock) state.hiddenRemovalReturn = null
                             }
                             PrivacyOperation.Lock -> {
                                 sendOtp.invalidatePrivacyContents(session)
@@ -301,11 +383,19 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                             // After a confirmed mutation, discard stale settings before retiring the grant.
                             state.settings = null
                             state.refreshSettings()
-                            onExit()
+                            onExit(false)
                             sendOtp.invalidatePrivacyContents(session)
                         } else {
                             if (op != PrivacyOperation.Unlock && op != PrivacyOperation.Setup) {
-                                onExit()
+                                val returningAfterShow = guidedShow &&
+                                    state.hiddenRemovalReturn == HiddenRemovalReturn.Settings &&
+                                    state.prompt === prompt && state.showSettings && ownsLockedAccess()
+                                if (returningAfterShow) {
+                                    pin = ""
+                                    state.hiddenRemovalReturn = HiddenRemovalReturn.Refreshing
+                                    state.settings = null
+                                }
+                                onExit(returningAfterShow)
                                 sendOtp.invalidatePrivacyContents(session)
                             }
                             state.prompt = null
@@ -323,7 +413,39 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                 }
             }
 
-            if (creatingCode || op == PrivacyOperation.Unlock || op == PrivacyOperation.Change || op == PrivacyOperation.Disable) {
+            if (op == PrivacyOperation.Remove && !state.busy && confirmedHide != false) {
+                if (confirmedHide == true) {
+                    HiddenRemovalGuidance(
+                        onDismiss = ::dismissPrompt,
+                        onSettings = {
+                            if (state.prompt === prompt && ownsLockedAccess() && confirmedHideSetting() == true) {
+                                state.prompt = null
+                                state.hiddenRemovalReturn = HiddenRemovalReturn.Settings
+                                state.showSettings = true
+                            }
+                        },
+                    )
+                } else {
+                    AlertDialog(
+                        onDismissRequest = ::dismissPrompt,
+                        title = { Text(op.title) },
+                        text = {
+                            if (state.refreshingSettings) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            else Text(stringResource(R.string.privacy_settings_unavailable))
+                        },
+                        dismissButton = {
+                            TextButton(onClick = ::dismissPrompt) { Text(stringResource(R.string.chats_archive_cancel)) }
+                        },
+                        confirmButton = {
+                            TextButton(enabled = !state.refreshingSettings, onClick = state::refreshSettings) {
+                                Text(stringResource(R.string.privacy_settings_refresh))
+                            }
+                        },
+                    )
+                }
+            } else if (creatingCode || op == PrivacyOperation.Unlock || op == PrivacyOperation.Change ||
+                op == PrivacyOperation.Disable || op == PrivacyOperation.Lock
+            ) {
                 var resetConfirmed by remember { mutableStateOf(false) }
                 val confirmReset = op == PrivacyOperation.Disable && !resetConfirmed
                 if (!creatingCode || (foreground && (!draftRequiresGrant || grant?.valid() == true))) PrivacyPinModal(
@@ -331,7 +453,7 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                     confirmReset = confirmReset,
                     busy = state.busy,
                     error = error,
-                    onDismiss = { if (!state.busy) state.prompt = null },
+                    onDismiss = ::dismissPrompt,
                     onConfirm = {
                         if (!state.busy) {
                             if (confirmReset) resetConfirmed = true else submitPrivacyOperation()
@@ -348,11 +470,11 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                     }
                 }
             } else {
-                AlertDialog(onDismissRequest = { if (!state.busy) state.prompt = null },
+                AlertDialog(onDismissRequest = ::dismissPrompt,
                     title = { Text(op.title) }, text = {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (op == PrivacyOperation.Remove) Text("Remove protection from this chat? Its archive setting will be preserved.")
-                            else if (op != PrivacyOperation.Setup) PinField(if (op == PrivacyOperation.Lock) "Privacy PIN" else "Current PIN", pin, { pin = it }, !state.busy)
+                            else if (op != PrivacyOperation.Setup) PinField("Current PIN", pin, { pin = it }, !state.busy)
                             if (op == PrivacyOperation.Setup) {
                                 PinField("New PIN", newPin, { newPin = it }, !state.busy)
                                 PinField("Confirm PIN", confirm, { confirm = it }, !state.busy)
@@ -367,7 +489,7 @@ internal fun PrivacyDialogs(session: SessionRecord, state: PrivacyUiState, sendO
                             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                             if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
-                    }, dismissButton = { TextButton(enabled = !state.busy, onClick = { state.prompt = null }) { Text("Cancel") } },
+                    }, dismissButton = { TextButton(enabled = !state.busy, onClick = ::dismissPrompt) { Text("Cancel") } },
                     confirmButton = {
                         TextButton(enabled = !state.busy, onClick = submitPrivacyOperation) { Text("Confirm") }
                     },
@@ -692,12 +814,14 @@ private fun PrivacyPinModal(
     val input = if (darkTheme) scheme.surfaceContainerHighest else ChatsMint
     val changePin = operation == PrivacyOperation.Change
     val title = when {
+        operation == PrivacyOperation.Lock -> R.string.privacy_lock_chat_title
         operation == PrivacyOperation.Unlock -> R.string.privacy_unlock_title
         changePin -> R.string.privacy_change_pin
         confirmReset -> R.string.privacy_reset_code_title
         else -> R.string.privacy_verify_pin_title
     }
     val description = when {
+        operation == PrivacyOperation.Lock -> R.string.privacy_lock_chat_description
         operation == PrivacyOperation.Unlock -> R.string.privacy_unlock_description
         changePin -> R.string.privacy_change_pin_description
         operation == PrivacyOperation.Code -> R.string.privacy_save_code_pin_description
@@ -705,98 +829,99 @@ private fun PrivacyPinModal(
         else -> R.string.privacy_verify_pin_description
     }
     val action = when {
+        operation == PrivacyOperation.Lock -> R.string.privacy_lock_chat_title
         operation == PrivacyOperation.Unlock -> R.string.privacy_unlock_action
         changePin -> R.string.privacy_change_pin_action
         confirmReset -> R.string.privacy_continue_to_pin
         else -> R.string.privacy_verify_and_save
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            decorFitsSystemWindows = false,
-            securePolicy = if (operation == PrivacyOperation.Code) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
-        ),
+    ConversationConfirmationModal(
+        title = stringResource(title),
+        glyph = ChatsGlyph.Lock,
+        actionLabel = stringResource(action),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm,
+        busy = busy,
+        showCancel = operation == PrivacyOperation.Lock,
+        scrollKey = confirmReset,
+        securePolicy = if (operation == PrivacyOperation.Code) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
     ) {
-        Box(Modifier.safeDrawingPadding().padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
-            Surface(
-                modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                color = if (darkTheme) ChatsCharcoal else Color.White,
-                contentColor = foreground,
+        Text(stringResource(description), style = MaterialTheme.typography.bodyMedium)
+        if (confirmReset) {
+            PrivacyNote(R.string.privacy_reset_code_note)
+        } else {
+            fields(
+                OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = input,
+                    unfocusedContainerColor = input,
+                    disabledContainerColor = input,
+                    focusedTextColor = foreground,
+                    unfocusedTextColor = foreground,
+                    focusedLabelColor = accent,
+                    unfocusedLabelColor = foreground,
+                    focusedBorderColor = accent,
+                    unfocusedBorderColor = Color.Transparent,
+                    disabledBorderColor = Color.Transparent,
+                    cursorColor = accent,
+                ),
+            )
+        }
+        if (error != null) {
+            Text(error, color = scheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent)
+    }
+}
+
+@Composable
+private fun HiddenRemovalGuidance(onDismiss: () -> Unit, onSettings: () -> Unit) {
+    ConversationConfirmationModal(
+        title = stringResource(R.string.privacy_remove_lock_title),
+        glyph = ChatsGlyph.EyeOff,
+        actionLabel = stringResource(R.string.privacy_go_to_settings),
+        onDismiss = onDismiss,
+        onConfirm = onSettings,
+        showCancel = true,
+        securePolicy = SecureFlagPolicy.SecureOn,
+    ) {
+        Text(
+            stringResource(R.string.privacy_remove_hidden_lock_description),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        PrivacyNote(R.string.privacy_remove_hidden_lock_note)
+    }
+}
+
+@Composable
+private fun PrivacyNote(message: Int) {
+    val scheme = MaterialTheme.colorScheme
+    val dark = scheme.surface.luminance() < 0.5f
+    val accent = if (dark) ChatsDarkAccent else ChatsTeal
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = if (dark) scheme.surfaceContainerHighest else ChatsMint,
+        contentColor = if (dark) scheme.onSurface else ChatsCharcoal,
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                val scroll = key(confirmReset) { rememberScrollState() }
-                Column(
-                    modifier = Modifier.verticalScroll(scroll).padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Surface(
-                            modifier = Modifier.size(48.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            color = input,
-                            contentColor = accent,
-                        ) {
-                            Box(contentAlignment = Alignment.Center) { ChatsIcon(ChatsGlyph.Lock) }
-                        }
-                        val closeLabel = stringResource(R.string.privacy_close_dialog)
-                        IconButton(
-                            onClick = onDismiss,
-                            enabled = !busy,
-                            modifier = Modifier.size(48.dp).semantics { contentDescription = closeLabel },
-                            colors = IconButtonDefaults.iconButtonColors(contentColor = accent),
-                        ) { ChatsIcon(ChatsGlyph.Close) }
-                    }
-                    Text(
-                        stringResource(title),
-                        modifier = Modifier.semantics { heading() },
-                        style = MaterialTheme.typography.headlineSmall,
-                    )
-                    Text(stringResource(description), style = MaterialTheme.typography.bodyMedium)
-                    if (confirmReset) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(16.dp),
-                            color = input,
-                            contentColor = foreground,
-                        ) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(stringResource(R.string.privacy_reset_code_scope_title), style = MaterialTheme.typography.labelLarge)
-                                Text(stringResource(R.string.privacy_reset_code_scope), style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
-                    } else {
-                        fields(
-                            OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = input,
-                                unfocusedContainerColor = input,
-                                disabledContainerColor = input,
-                                focusedTextColor = foreground,
-                                unfocusedTextColor = foreground,
-                                focusedLabelColor = accent,
-                                unfocusedLabelColor = foreground,
-                                focusedBorderColor = accent,
-                                unfocusedBorderColor = Color.Transparent,
-                                disabledBorderColor = Color.Transparent,
-                                cursorColor = accent,
-                            ),
-                        )
-                    }
-                    if (error != null) {
-                        Text(error, color = scheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    }
-                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = accent)
-                    Button(
-                        onClick = onConfirm,
-                        enabled = !busy,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = accent,
-                            contentColor = if (darkTheme) ChatsCharcoal else Color.White,
-                        ),
-                    ) { Text(stringResource(action)) }
+                CompositionLocalProvider(LocalContentColor provides accent) {
+                    ChatsIcon(ChatsGlyph.ShieldCheck)
                 }
+                Text(
+                    stringResource(R.string.privacy_reset_code_note_title),
+                    color = accent,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
+            Text(
+                stringResource(message),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 }
