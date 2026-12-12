@@ -3,6 +3,7 @@
  */
 package com.example.sandesh.ui.auth
 
+import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.SharedLocation
 
 
@@ -37,9 +38,10 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal const val VerificationCodeLength = 6
 private const val DevelopmentOtpDisplayMillis = 30_000L
@@ -106,7 +108,6 @@ internal class SendOtpViewModel(
 
     private var sessionGeneration = 0L
     private var pendingSession: PendingSession? = null
-    private var restoredPagePreparationOwner: SessionRecord? = null
     private var invalidationIntent: InvalidationIntent? = null
     private var validationJob: Job? = null
     private var lastValidationAt: Long? = null
@@ -135,6 +136,19 @@ internal class SendOtpViewModel(
 
     val signalRState = signalRCoordinator.state
     val contentRevision = signalRCoordinator.contentRevision
+    internal class PreparedDashboard(
+        val session: SessionRecord,
+        val sensitiveRevision: Long,
+        val cacheRevision: Long,
+        val pages: List<List<ConversationSummary>>?,
+    )
+
+    private var preparedDashboard: PreparedDashboard? = null
+    var preparingRestoredDashboard by mutableStateOf(false)
+        private set
+    // Retiring disk access also retires any saved rows already visible in the dashboard.
+    var dashboardCacheRevision by mutableLongStateOf(0L)
+        private set
     val chatActivity = signalRCoordinator.activity
     private var chatForeground = false
 
@@ -187,6 +201,7 @@ internal class SendOtpViewModel(
         viewModelScope.launch {
             contentRevision.collect { revision ->
                 if (offlineCache?.observeSensitiveRevision(revision.sensitiveVersion) == true) {
+                    dashboardCacheRevision++
                     offlineCache.flushInvalidation()
                 }
             }
@@ -497,10 +512,7 @@ internal class SendOtpViewModel(
                 return@launch
             }
             when (result) {
-                is StorageResult.Success -> {
-                    val session = result.value
-                    publishSession(session, elapsedDeadline(session), Validation.Pending, storageGeneration)
-                }
+                is StorageResult.Success -> publishRestoredSession(result.value, generation, storageGeneration)
                 StorageResult.NoStoredSession, StorageResult.RestorationBlocked, StorageResult.OriginMismatch -> {
                     retireOfflineCache()
                     authenticationState = AuthenticationState.Unauthenticated()
@@ -513,6 +525,47 @@ internal class SendOtpViewModel(
                     authenticationState = AuthenticationState.StorageRecovery(Recovery.Read)
             }
         }
+    }
+
+    private suspend fun publishRestoredSession(session: SessionRecord, generation: Long, storageGeneration: Long) {
+        preparingRestoredDashboard = true
+        try {
+            val deadline = elapsedDeadline(session)
+            publishSession(session, deadline, Validation.Pending, storageGeneration)
+            val revision = contentRevision.value.sensitiveVersion
+            if (generation != sessionGeneration || !ownsOfflineRequest(session, revision)) return
+            val cacheRevision = dashboardCacheRevision
+            // Server validation starts with publishSession. Only the local lookup gates the launch frame.
+            val pages = try {
+                readDashboardConversations(session, revision, cacheRevision)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            val currentRevision = contentRevision.value.sensitiveVersion
+            val currentCacheRevision = dashboardCacheRevision
+            if (generation == sessionGeneration && sessionStore.currentGeneration() == storageGeneration &&
+                ownsOfflineRequest(session, currentRevision)
+            ) {
+                // A miss or a revoked result still completes this startup lookup.
+                val eligible = pages.takeIf { revision == currentRevision && cacheRevision == currentCacheRevision }
+                preparedDashboard = PreparedDashboard(session, currentRevision, currentCacheRevision, eligible)
+            }
+        } finally {
+            if (generation == sessionGeneration) preparingRestoredDashboard = false
+        }
+    }
+
+    fun preparedDashboardFor(session: SessionRecord, sensitiveRevision: Long): PreparedDashboard? =
+        preparedDashboard?.takeIf {
+            it.session === session && it.sensitiveRevision == sensitiveRevision &&
+                it.cacheRevision == dashboardCacheRevision && ownsOfflineRequest(session, sensitiveRevision) &&
+                !com.example.sandesh.data.privacy.PrivacyMemory.active(session)
+        }
+
+    fun consumePreparedDashboard(prepared: PreparedDashboard) {
+        if (preparedDashboard === prepared) preparedDashboard = null
     }
 
     fun retryStorage() {
@@ -549,7 +602,6 @@ internal class SendOtpViewModel(
         }
 
         val state = AuthenticationState.Authenticated(session, deadline, validation, storageGeneration)
-        restoredPagePreparationOwner = session.takeIf { validation == Validation.Pending }
         offlineCache?.bind(session, contentRevision.value.sensitiveVersion)
         authenticationState = state
         lastValidationAt = if (validation == Validation.Confirmed) SystemClock.elapsedRealtime() else null
@@ -683,13 +735,17 @@ internal class SendOtpViewModel(
     }
 
     private fun retireOfflineCache() {
-        restoredPagePreparationOwner = null
+        preparedDashboard = null
+        preparingRestoredDashboard = false
         offlineCache?.retire()
+        dashboardCacheRevision++
         viewModelScope.launch { offlineCache?.flushInvalidation() }
     }
 
     private fun invalidateOfflineContents() {
+        preparedDashboard = null
         offlineCache?.invalidateContents()
+        dashboardCacheRevision++
         viewModelScope.launch { offlineCache?.flushInvalidation() }
     }
 
@@ -719,63 +775,59 @@ internal class SendOtpViewModel(
         signalRCoordinator.invalidateAfterConversationAction(owner)
     }
 
+    suspend fun readDashboardConversations(
+        session: SessionRecord, sensitiveRevision: Long, cacheRevision: Long,
+    ): List<List<ConversationSummary>>? {
+        checkSessionExpiration()
+        val cache = offlineCache ?: return null
+        fun canRead() = dashboardCacheRevision == cacheRevision && ownsOfflineRequest(session, sensitiveRevision) &&
+                !com.example.sandesh.data.privacy.PrivacyMemory.active(session)
+
+        // A securely restored session may use its previously authorized Normal snapshot while validation runs.
+        if (!canRead()) return null
+        cache.observeSensitiveRevision(sensitiveRevision)
+        val ticket = withContext(Dispatchers.IO) { cache.ticket(session) } ?: return null
+        val pages = cache.readDashboardConversations(ticket)
+        currentCoroutineContext().ensureActive()
+        return pages.takeIf { canRead() && cache.isCurrent(ticket) }
+    }
+
     suspend fun loadConversations(
-        expectedSession: SessionRecord, page: Int, section: ConversationSection = ConversationSection.Normal,
+        expectedSession: SessionRecord, page: Int, section: ConversationSection,
     ): ConversationResult {
         checkSessionExpiration()
         val revision = contentRevision.value.sensitiveVersion
         if (!ownsOfflineRequest(expectedSession, revision)) return ConversationResult.Unauthorized
-        val cache = offlineCache
-        cache?.observeSensitiveRevision(revision)
-        val ticket = if (section == ConversationSection.Normal) cache?.ticket(expectedSession) else null
-        val preparedPage = if (page == 1 && restoredPagePreparationOwner === expectedSession &&
-            cache != null && ticket != null && cache.isCurrent(ticket) &&
-            !com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)
-        ) {
-            restoredPagePreparationOwner = null
-            // A live response can cancel this read without joining a blocking disk operation.
-            viewModelScope.async { cache.readConversations(ticket, page) }
-        } else null
+        offlineCache?.observeSensitiveRevision(revision)
+        val cacheRevision = dashboardCacheRevision
+        val result = ConversationClient.getConversations(expectedSession, page, section)
+        currentCoroutineContext().ensureActive()
         val accessChanged = ConversationResult.Failure("Chat access changed. Please refresh.")
-
-        try {
-            val result = ConversationClient.getConversations(expectedSession, page, section)
-            currentCoroutineContext().ensureActive()
-            if (!ownsOfflineRequest(expectedSession, revision)) return accessChanged
-
-            val response = when (result) {
-                is ConversationResult.Success -> {
-                    preparedPage?.cancel()
-                    if (cache != null && ticket != null) cache.saveConversations(ticket, page, result.conversations)
-                    result
-                }
-                ConversationResult.Unauthorized -> {
-                    invalidateOfflineContents()
-                    result
-                }
-                is ConversationResult.Failure -> {
-                    if (result.accessDenied) invalidateOfflineContents()
-                    if (result.allowCached && !result.accessDenied && cache != null && ticket != null) {
-                        if (!cache.isCurrent(ticket)) return accessChanged
-                        if (com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)) return accessChanged
-                        // A prepared miss is also a completed lookup. Do not read the same page twice.
-                        val cached = if (preparedPage == null) cache.readConversations(ticket, page) else preparedPage.await()
-                        cached?.let { ConversationResult.Success(it, fromCache = true) } ?: result
-                    } else result
-                }
-            }
-
-            currentCoroutineContext().ensureActive()
-            if (!ownsOfflineRequest(expectedSession, revision)) return accessChanged
-            if (response is ConversationResult.Success && ticket != null) {
-                if (cache?.isCurrent(ticket) != true ||
-                    (response.fromCache && com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession))
-                ) return accessChanged
-            }
-            return response
-        } finally {
-            preparedPage?.cancel()
+        if (!ownsOfflineRequest(expectedSession, revision)) return accessChanged
+        if (result == ConversationResult.Unauthorized ||
+            (result is ConversationResult.Failure && result.accessDenied)
+        ) {
+            invalidateOfflineContents()
+            return result
         }
+        return if (dashboardCacheRevision == cacheRevision) result else accessChanged
+    }
+
+    suspend fun saveDashboardConversations(
+        session: SessionRecord, sensitiveRevision: Long, liveRevision: Long,
+        pages: List<List<ConversationSummary>>,
+    ) {
+        val cache = offlineCache ?: return
+        val current = authenticationState as? AuthenticationState.Authenticated ?: return
+        val cacheRevision = dashboardCacheRevision
+        fun isLatest() = dashboardCacheRevision == cacheRevision && contentRevision.value.let {
+            it.version == liveRevision && it.sensitiveVersion == sensitiveRevision
+        } && remainingMillis(session, current.elapsedDeadline) > 0L &&
+                !com.example.sandesh.data.privacy.PrivacyMemory.active(session)
+
+        if (current.session !== session || !isLatest()) return
+        val ticket = withContext(Dispatchers.IO) { cache.ticket(session) } ?: return
+        cache.saveConversations(ticket, pages, ::isLatest)
     }
 
     suspend fun performConversationAction(

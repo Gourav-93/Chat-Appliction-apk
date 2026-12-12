@@ -1,3 +1,4 @@
+// Verifies encrypted offline cache restoration and authorization boundaries.
 package com.example.sandesh
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -37,7 +38,7 @@ class OfflineChatCacheInstrumentedTest {
         try {
             cache.bind(first, 0)
             val ticket = requireNotNull(cache.ticket(first))
-            cache.saveConversations(ticket, 1, listOf(conversation))
+            cache.saveConversations(ticket, listOf(listOf(conversation))) { true }
             cache.saveHistory(ticket, 42, 1, listOf(message))
             assertEquals(listOf(message), cache.readHistory(ticket, 42))
             val files = File(context.noBackupFilesDir, name).walkTopDown().filter { it.isFile }.toList()
@@ -70,7 +71,7 @@ class OfflineChatCacheInstrumentedTest {
             assertNull(reopened.readHistory(restoredTicket, 42))
             val current = requireNotNull(reopened.ticket(restored))
             assertNull(reopened.readConversations(current, 1))
-            reopened.saveConversations(current, 1, listOf(conversation.copy(isLocked = true)))
+            reopened.saveConversations(current, listOf(listOf(conversation.copy(isLocked = true)))) { true }
             assertNull(reopened.readConversations(current, 1))
             reopened.retire()
             reopened.flushInvalidation()

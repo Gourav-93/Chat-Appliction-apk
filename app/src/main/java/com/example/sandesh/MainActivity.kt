@@ -12,8 +12,11 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import com.example.sandesh.data.privacy.*
@@ -50,6 +53,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -57,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import com.example.sandesh.data.preferences.LocalUiPreferences
@@ -158,6 +163,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val otpFlow = sendOtp
+        var launchContentReady = false
+        val holdLaunchWindow = otpFlow?.authenticationState == AuthenticationState.Restoring ||
+            otpFlow?.preparingRestoredDashboard == true
         val preferences = LocalUiPreferences(applicationContext)
         val initialDarkTheme = preferences.darkTheme()
         val initialSystemBars = systemBarsFor(otpFlow?.authenticationState, initialDarkTheme)
@@ -167,6 +175,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var darkTheme by remember { mutableStateOf(initialDarkTheme) }
             val state = otpFlow?.authenticationState
+            val preparingDashboard = otpFlow?.preparingRestoredDashboard == true
             val effectiveDark = when (state) {
                 is AuthenticationState.Authenticated, AuthenticationState.LoggingOut -> darkTheme
                 else -> true
@@ -176,7 +185,8 @@ class MainActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = systemBars, navigationBarStyle = systemBars)
             }
             SandeshTheme(darkTheme = effectiveDark, dynamicColor = false) {
-                val snackbar = remember { SnackbarHostState() }
+                val snackbarSession = (state as? AuthenticationState.Authenticated)?.session
+                val snackbar = remember(snackbarSession) { SnackbarHostState() }
                 val signedOut = state as? AuthenticationState.Unauthenticated
                 val notice = signedOut?.noticeRes?.let {
                     val message = stringResource(it)
@@ -186,20 +196,23 @@ class MainActivity : ComponentActivity() {
                         message
                     }
                 }
-                LaunchedEffect(notice) {
+                LaunchedEffect(snackbar, notice) {
                     if (notice != null) snackbar.showSnackbar(notice)
                 }
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     containerColor = Color.Transparent,
-                    snackbarHost = { SnackbarHost(snackbar) }
+                    snackbarHost = { key(snackbar) { SnackbarHost(snackbar) } }
                 ) { innerPadding ->
-                    if (otpFlow != null && state != null) {
+                    if (preparingDashboard) {
+                        SessionProgress(innerPadding, R.string.login_session_restoring)
+                    } else if (otpFlow != null && state != null) {
                         AuthenticationContent(
                             innerPadding, otpFlow, newChatFlow, chatFlow, state, foreground, lastInteraction,
                             protectScreen = { enabled -> if (enabled) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) },
                             onInteraction = { lastInteraction = SystemClock.elapsedRealtime() },
                             darkTheme = darkTheme,
+                            snackbar = snackbar,
                             onToggleTheme = { darkTheme = !darkTheme; preferences.saveDarkTheme(darkTheme) }
                         )
                     } else {
@@ -207,8 +220,20 @@ class MainActivity : ComponentActivity() {
                             Text("Backend URL is missing or invalid. Configure the release HTTPS origin and rebuild.", color = Color.White)
                         }
                     }
+                    SideEffect { launchContentReady = state != AuthenticationState.Restoring && !preparingDashboard }
                 }
             }
+        }
+        if (holdLaunchWindow) {
+            val content = findViewById<View>(android.R.id.content)
+            // Keep the launch window until Compose has applied the ready destination.
+            content.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (!launchContentReady) return false
+                    content.viewTreeObserver.removeOnPreDrawListener(this)
+                    return true
+                }
+            })
         }
     }
 
@@ -284,6 +309,7 @@ private fun AuthenticationContent(
     protectScreen: (Boolean) -> Unit,
     onInteraction: () -> Unit,
     darkTheme: Boolean,
+    snackbar: SnackbarHostState,
     onToggleTheme: () -> Unit,
 ) {
     LaunchedEffect(state) {
@@ -331,7 +357,15 @@ private fun AuthenticationContent(
             val dashboardStateHolder = rememberSaveableStateHolder()
             val privacy = remember(state.session) { PrivacyUiState() }
             val dashboardSensitiveRevision = contentRevision.sensitiveVersion
-            val dashboardState = rememberChatsDashboardState(state.session, dashboardSensitiveRevision, privacy)
+            val preparedDashboard = sendOtp.preparedDashboardFor(state.session, dashboardSensitiveRevision)
+            val dashboardState = rememberChatsDashboardState(
+                state.session, dashboardSensitiveRevision, privacy,
+                initialNormalPages = preparedDashboard?.pages,
+                initialCacheRevision = preparedDashboard?.cacheRevision,
+            )
+            if (preparedDashboard != null) {
+                SideEffect { sendOtp.consumePreparedDashboard(preparedDashboard) }
+            }
             val latestDashboardState by rememberUpdatedState(dashboardState)
             var chatActionBusy by remember(state.session) { mutableStateOf(false) }
             val latestInteraction by rememberUpdatedState(lastInteraction)
@@ -679,6 +713,9 @@ private fun AuthenticationContent(
                         liveRevision = contentRevision.version,
                         sensitiveRevision = dashboardSensitiveRevision,
                         loadConversations = sendOtp::loadConversations,
+                        readSavedConversations = sendOtp::readDashboardConversations,
+                        savedConversationsRevision = { sendOtp.dashboardCacheRevision },
+                        saveConversations = sendOtp::saveDashboardConversations,
                         performAction = sendOtp::performConversationAction,
                         highlightedConversationId = highlightedConversationId,
                         signalRState = signalRState,
@@ -859,6 +896,8 @@ private fun AuthenticationContent(
                 }
             }
 
+            val privacyFeedbackScope = key(state.session) { rememberCoroutineScope() }
+            val privacyPinSetMessage = stringResource(R.string.privacy_pin_set_success)
             PrivacyDialogs(
                 state.session, privacy, sendOtp, foreground,
                 settingsConfirmed = {
@@ -869,6 +908,13 @@ private fun AuthenticationContent(
                 },
                 onGrant = { grant, stillRequested -> acceptGrant(grant, stillRequested) },
                 onExit = { returningAfterShow -> exitPrivacy(returningAfterShow) },
+                onSetupSuccess = {
+                    privacyFeedbackScope.launch {
+                        if ((sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === state.session) {
+                            snackbar.showSnackbar(privacyPinSetMessage, duration = SnackbarDuration.Short)
+                        }
+                    }
+                },
             )
             if (showLogoutConfirmation && !showNewChat && selectedChat == null) {
                 LogoutConfirmationDialog(
