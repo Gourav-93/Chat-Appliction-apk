@@ -53,6 +53,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -60,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import com.example.sandesh.data.preferences.LocalUiPreferences
@@ -183,7 +185,8 @@ class MainActivity : ComponentActivity() {
                 enableEdgeToEdge(statusBarStyle = systemBars, navigationBarStyle = systemBars)
             }
             SandeshTheme(darkTheme = effectiveDark, dynamicColor = false) {
-                val snackbar = remember { SnackbarHostState() }
+                val snackbarSession = (state as? AuthenticationState.Authenticated)?.session
+                val snackbar = remember(snackbarSession) { SnackbarHostState() }
                 val signedOut = state as? AuthenticationState.Unauthenticated
                 val notice = signedOut?.noticeRes?.let {
                     val message = stringResource(it)
@@ -193,13 +196,13 @@ class MainActivity : ComponentActivity() {
                         message
                     }
                 }
-                LaunchedEffect(notice) {
+                LaunchedEffect(snackbar, notice) {
                     if (notice != null) snackbar.showSnackbar(notice)
                 }
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     containerColor = Color.Transparent,
-                    snackbarHost = { SnackbarHost(snackbar) }
+                    snackbarHost = { key(snackbar) { SnackbarHost(snackbar) } }
                 ) { innerPadding ->
                     if (preparingDashboard) {
                         SessionProgress(innerPadding, R.string.login_session_restoring)
@@ -209,6 +212,7 @@ class MainActivity : ComponentActivity() {
                             protectScreen = { enabled -> if (enabled) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) },
                             onInteraction = { lastInteraction = SystemClock.elapsedRealtime() },
                             darkTheme = darkTheme,
+                            snackbar = snackbar,
                             onToggleTheme = { darkTheme = !darkTheme; preferences.saveDarkTheme(darkTheme) }
                         )
                     } else {
@@ -305,6 +309,7 @@ private fun AuthenticationContent(
     protectScreen: (Boolean) -> Unit,
     onInteraction: () -> Unit,
     darkTheme: Boolean,
+    snackbar: SnackbarHostState,
     onToggleTheme: () -> Unit,
 ) {
     LaunchedEffect(state) {
@@ -891,6 +896,8 @@ private fun AuthenticationContent(
                 }
             }
 
+            val privacyFeedbackScope = key(state.session) { rememberCoroutineScope() }
+            val privacyPinSetMessage = stringResource(R.string.privacy_pin_set_success)
             PrivacyDialogs(
                 state.session, privacy, sendOtp, foreground,
                 settingsConfirmed = {
@@ -901,6 +908,13 @@ private fun AuthenticationContent(
                 },
                 onGrant = { grant, stillRequested -> acceptGrant(grant, stillRequested) },
                 onExit = { returningAfterShow -> exitPrivacy(returningAfterShow) },
+                onSetupSuccess = {
+                    privacyFeedbackScope.launch {
+                        if ((sendOtp.authenticationState as? AuthenticationState.Authenticated)?.session === state.session) {
+                            snackbar.showSnackbar(privacyPinSetMessage, duration = SnackbarDuration.Short)
+                        }
+                    }
+                },
             )
             if (showLogoutConfirmation && !showNewChat && selectedChat == null) {
                 LogoutConfirmationDialog(
