@@ -12,8 +12,11 @@ import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import com.example.sandesh.data.privacy.*
@@ -158,6 +161,9 @@ class MainActivity : ComponentActivity() {
         }
 
         val otpFlow = sendOtp
+        var launchContentReady = false
+        val holdLaunchWindow = otpFlow?.authenticationState == AuthenticationState.Restoring ||
+            otpFlow?.preparingRestoredDashboard == true
         val preferences = LocalUiPreferences(applicationContext)
         val initialDarkTheme = preferences.darkTheme()
         val initialSystemBars = systemBarsFor(otpFlow?.authenticationState, initialDarkTheme)
@@ -167,6 +173,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var darkTheme by remember { mutableStateOf(initialDarkTheme) }
             val state = otpFlow?.authenticationState
+            val preparingDashboard = otpFlow?.preparingRestoredDashboard == true
             val effectiveDark = when (state) {
                 is AuthenticationState.Authenticated, AuthenticationState.LoggingOut -> darkTheme
                 else -> true
@@ -194,7 +201,9 @@ class MainActivity : ComponentActivity() {
                     containerColor = Color.Transparent,
                     snackbarHost = { SnackbarHost(snackbar) }
                 ) { innerPadding ->
-                    if (otpFlow != null && state != null) {
+                    if (preparingDashboard) {
+                        SessionProgress(innerPadding, R.string.login_session_restoring)
+                    } else if (otpFlow != null && state != null) {
                         AuthenticationContent(
                             innerPadding, otpFlow, newChatFlow, chatFlow, state, foreground, lastInteraction,
                             protectScreen = { enabled -> if (enabled) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) },
@@ -207,8 +216,20 @@ class MainActivity : ComponentActivity() {
                             Text("Backend URL is missing or invalid. Configure the release HTTPS origin and rebuild.", color = Color.White)
                         }
                     }
+                    SideEffect { launchContentReady = state != AuthenticationState.Restoring && !preparingDashboard }
                 }
             }
+        }
+        if (holdLaunchWindow) {
+            val content = findViewById<View>(android.R.id.content)
+            // Keep the launch window until Compose has applied the ready destination.
+            content.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (!launchContentReady) return false
+                    content.viewTreeObserver.removeOnPreDrawListener(this)
+                    return true
+                }
+            })
         }
     }
 
@@ -331,7 +352,15 @@ private fun AuthenticationContent(
             val dashboardStateHolder = rememberSaveableStateHolder()
             val privacy = remember(state.session) { PrivacyUiState() }
             val dashboardSensitiveRevision = contentRevision.sensitiveVersion
-            val dashboardState = rememberChatsDashboardState(state.session, dashboardSensitiveRevision, privacy)
+            val preparedDashboard = sendOtp.preparedDashboardFor(state.session, dashboardSensitiveRevision)
+            val dashboardState = rememberChatsDashboardState(
+                state.session, dashboardSensitiveRevision, privacy,
+                initialNormalPages = preparedDashboard?.pages,
+                initialCacheRevision = preparedDashboard?.cacheRevision,
+            )
+            if (preparedDashboard != null) {
+                SideEffect { sendOtp.consumePreparedDashboard(preparedDashboard) }
+            }
             val latestDashboardState by rememberUpdatedState(dashboardState)
             var chatActionBusy by remember(state.session) { mutableStateOf(false) }
             val latestInteraction by rememberUpdatedState(lastInteraction)
@@ -679,6 +708,9 @@ private fun AuthenticationContent(
                         liveRevision = contentRevision.version,
                         sensitiveRevision = dashboardSensitiveRevision,
                         loadConversations = sendOtp::loadConversations,
+                        readSavedConversations = sendOtp::readDashboardConversations,
+                        savedConversationsRevision = { sendOtp.dashboardCacheRevision },
+                        saveConversations = sendOtp::saveDashboardConversations,
                         performAction = sendOtp::performConversationAction,
                         highlightedConversationId = highlightedConversationId,
                         signalRState = signalRState,

@@ -10,11 +10,13 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.conversations.ConversationClient.PAGE_SIZE
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,6 +31,7 @@ import javax.crypto.spec.GCMParameterSpec
 private const val CacheAlias = "com.example.sandesh.offline.history.v1"
 private const val CacheVersion: Byte = 1
 private const val MaxPages = 10
+private const val ConversationsRecord = "conversations"
 private const val MaxMessages = 300
 private const val MaxRecordBytes = 8 * 1024 * 1024
 private const val MaxCacheBytes = 64L * 1024 * 1024
@@ -96,38 +99,36 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         synchronized(diskLock) { purgeIfRequired() }
     }
 
-    suspend fun readConversations(ticket: Ticket, page: Int): List<ConversationSummary>? = access(ticket) { dir ->
-        if (page !in 1..MaxPages) return@access null
-        readArray(dir, ticket, "page-$page")?.let(::decodeConversations)
-    }
+    suspend fun readConversations(ticket: Ticket, page: Int): List<ConversationSummary>? =
+        readDashboardConversations(ticket)?.getOrNull(page - 1)
 
-    suspend fun saveConversations(ticket: Ticket, page: Int, conversations: List<ConversationSummary>) {
+    suspend fun readDashboardConversations(ticket: Ticket): List<List<ConversationSummary>>? =
+        access(ticket) { dir -> readConversationPages(dir, ticket) }
+
+    suspend fun saveConversations(
+        ticket: Ticket, pages: List<List<ConversationSummary>>, isLatest: () -> Boolean,
+    ) {
+        val context = kotlin.coroutines.coroutineContext
+        val canCommit = { context.isActive && isLatest() && isCurrent(ticket) }
         access(ticket) { dir ->
-            if (page !in 1..MaxPages || conversations.any { it.isLocked || it.isArchived }) return@access null
-            val name = "page-$page"
-            val previousPage = readArray(dir, ticket, name)
-            val previous = previousPage?.let(::decodeConversations).orEmpty()
-            val retained = conversations.map { it.conversationId }.toSet()
-            // A removed row may have become locked/deleted/archived. Discard its old history.
-            previous.filter { it.conversationId !in retained }.forEach {
-                atomic(dir, "history-${it.conversationId}").delete()
-            }
-            // The server's short page ends the normal-chat list. Later cached pages
-            // are no longer authoritative and may contain conversations now hidden.
-            if (conversations.size < 30) {
-                for (laterPage in (page + 1)..MaxPages) {
-                    readArray(dir, ticket, "page-$laterPage")?.let(::decodeConversations).orEmpty()
-                        .filter { it.conversationId !in retained }.forEach {
-                            atomic(dir, "history-${it.conversationId}").delete()
-                        }
-                    atomic(dir, "page-$laterPage").delete()
+            val prefix = pages.take(MaxPages)
+            if (!canCommit() || !validConversationPages(prefix)) return@access null
+            val serialized = encodeConversationPages(prefix)
+            if (read(dir, ticket, ConversationsRecord) != serialized &&
+                !write(dir, ticket, ConversationsRecord, serialized, canCommit)
+            ) return@access null
+            if (!canCommit()) return@access null
+            deleteLegacyConversationPages(dir)
+            // A complete Normal list can retire missing histories. A bounded prefix cannot.
+            if (pages.size <= MaxPages && prefix.last().size < PAGE_SIZE) {
+                val present = prefix.flatten().mapTo(mutableSetOf()) { it.conversationId }
+                dir.listFiles().orEmpty().forEach { file ->
+                    if (!file.name.startsWith("history-") || !file.name.endsWith(".cache")) return@forEach
+                    val id = file.name.removePrefix("history-").removeSuffix(".cache").toIntOrNull()
+                    if (id != null && id !in present && canCommit()) atomic(dir, "history-$id").delete()
                 }
             }
-            val values = JSONArray()
-            conversations.forEach { values.put(encodeConversation(it)) }
-            val serialized = values.toString()
-            // Finish pruning before deciding whether the committed page already matches.
-            if (previousPage?.toString() != serialized) write(dir, ticket, name, serialized)
+            pruneHistories(dir)
             Unit
         }
     }
@@ -301,22 +302,29 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         } catch (_: Exception) { null }
     }
 
-    private fun write(dir: File, ticket: Ticket, name: String, value: String) {
-        if (!isCurrent(ticket)) return
+    private fun write(
+        dir: File, ticket: Ticket, name: String, value: String, canCommit: () -> Boolean = { true },
+    ): Boolean {
+        if (!isCurrent(ticket) || !canCommit()) return false
         val plain = value.toByteArray(Charsets.UTF_8)
         try {
-            if (plain.size > MaxRecordBytes - 29) return
-            val key = encryptionKey(true) ?: return
+            if (plain.size > MaxRecordBytes - 29) return false
+            val key = encryptionKey(true) ?: return false
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
-            if (cipher.iv.size != 12) return
+            if (cipher.iv.size != 12) return false
             cipher.updateAAD(aad(ticket, name))
             val raw = byteArrayOf(CacheVersion) + cipher.iv + cipher.doFinal(plain)
             val file = atomic(dir, name)
             val stream = file.startWrite()
             try {
                 stream.write(raw)
+                if (!isCurrent(ticket) || !canCommit()) {
+                    file.failWrite(stream)
+                    return false
+                }
                 file.finishWrite(stream)
+                return true
             } catch (failure: Exception) {
                 file.failWrite(stream)
                 throw failure
@@ -327,10 +335,77 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
     private fun readArray(dir: File, ticket: Ticket, name: String) = read(dir, ticket, name)?.let(::JSONArray)
     private fun readObject(dir: File, ticket: Ticket, name: String) = read(dir, ticket, name)?.let(::JSONObject)
 
-    private fun knownNormalConversation(dir: File, ticket: Ticket, id: Int): Boolean =
-        id > 0 && (1..MaxPages).any { page ->
-            readArray(dir, ticket, "page-$page")?.let(::decodeConversations)?.any { it.conversationId == id } == true
+    private fun readConversationPages(dir: File, ticket: Ticket): List<List<ConversationSummary>>? {
+        val stored = readObject(dir, ticket, ConversationsRecord)
+        if (stored != null) {
+            val rows = stored.getJSONObject("rows")
+            val order = stored.getJSONArray("pages")
+            if (order.length() !in 1..MaxPages) return null
+            val pages = List(order.length()) { page ->
+                val ids = order.getJSONArray(page)
+                if (ids.length() > PAGE_SIZE) return null
+                List(ids.length()) { index ->
+                    val id = ids.getInt(index)
+                    decodeConversation(rows.getJSONObject(id.toString())).also {
+                        if (it.conversationId != id) return null
+                    }
+                }
+            }
+            return pages.takeIf { validConversationPages(it) && rows.length() == it.sumOf { page -> page.size } }
         }
+        if (atomic(dir, ConversationsRecord).baseFile.exists()) return null
+
+        // Old pages were written independently. Import only their contiguous, unambiguous prefix.
+        val seen = mutableSetOf<Int>()
+        val legacy = mutableListOf<List<ConversationSummary>>()
+        for (page in 1..MaxPages) {
+            val rows = try {
+                readArray(dir, ticket, "page-$page")?.let { values ->
+                    if (values.length() > PAGE_SIZE) return@let null
+                    List(values.length()) { decodeConversation(values.getJSONObject(it)) }
+                }
+            } catch (_: org.json.JSONException) { null } ?: break
+            if (!rows.all { validNormalConversation(it) && seen.add(it.conversationId) }) break
+            legacy.add(rows)
+            if (rows.size < PAGE_SIZE) break
+        }
+        if (legacy.isEmpty()) return null
+        if (write(dir, ticket, ConversationsRecord, encodeConversationPages(legacy))) {
+            deleteLegacyConversationPages(dir)
+            pruneHistories(dir)
+        }
+        return legacy
+    }
+
+    private fun validConversationPages(pages: List<List<ConversationSummary>>): Boolean {
+        if (pages.isEmpty() || pages.last().size > PAGE_SIZE || pages.dropLast(1).any { it.size != PAGE_SIZE }) return false
+        val seen = mutableSetOf<Int>()
+        return pages.all { page -> page.all { validNormalConversation(it) && seen.add(it.conversationId) } }
+    }
+
+    private fun validNormalConversation(row: ConversationSummary): Boolean =
+        row.conversationId > 0 && row.otherUserId.isNotBlank() && !row.isLocked && !row.isArchived
+
+    private fun encodeConversationPages(pages: List<List<ConversationSummary>>): String {
+        val rows = JSONObject()
+        val order = JSONArray()
+        for (page in pages) {
+            val ids = JSONArray()
+            for (row in page) {
+                rows.put(row.conversationId.toString(), encodeConversation(row))
+                ids.put(row.conversationId)
+            }
+            order.put(ids)
+        }
+        return JSONObject().put("rows", rows).put("pages", order).toString()
+    }
+
+    private fun deleteLegacyConversationPages(dir: File) {
+        for (page in 1..MaxPages) atomic(dir, "page-$page").delete()
+    }
+
+    private fun knownNormalConversation(dir: File, ticket: Ticket, id: Int): Boolean =
+        id > 0 && readConversationPages(dir, ticket)?.any { page -> page.any { it.conversationId == id } } == true
 
     private fun pruneHistories(dir: File) {
         val histories = dir.listFiles()?.filter { it.name.startsWith("history-") && it.name.endsWith(".cache") }
@@ -355,11 +430,9 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         .put("lastAt", c.lastMessageAt ?: JSONObject.NULL).put("lastSender", c.lastMessageSenderId ?: JSONObject.NULL)
         .put("unread", c.unreadCount)
 
-    private fun decodeConversations(array: JSONArray): List<ConversationSummary> = (0 until array.length()).map { index ->
-        val c = array.getJSONObject(index)
+    private fun decodeConversation(c: JSONObject) =
         ConversationSummary(c.getInt("id"), c.getString("user"), c.getString("name"), c.stringOrNull("mobile"),
             c.stringOrNull("last"), c.stringOrNull("lastAt"), c.stringOrNull("lastSender"), c.getInt("unread"), false, false)
-    }.filter { it.conversationId > 0 && it.otherUserId.isNotBlank() }.take(30)
 
     private fun encodeMessage(m: ChatMessage) = JSONObject()
         .put("id", m.id).put("conversation", m.conversationId).put("sender", m.senderId).put("name", m.senderName)
