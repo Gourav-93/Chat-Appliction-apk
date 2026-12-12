@@ -1277,8 +1277,11 @@ private fun MessageComposer(
     var editingValue by remember { mutableStateOf(TextFieldValue(state.text, TextRange(state.text.length))) }
     val renderedValue = editingValue
     val field = if (renderedValue.text == state.text) renderedValue else TextFieldValue(state.text, TextRange(state.text.length))
-    val inputEnabled = !state.sending && !state.uncertain
-    val token = if (field.selection.collapsed && field.composition == null && inputEnabled)
+    val canEditDraft = !state.sending && !state.uncertain
+    // Keep the keyboard session and picker alive while an ordinary send owns the draft.
+    val canKeepInputOpen = !state.uncertain &&
+        (!state.sending || (state.editingMessageId == null && state.attachments.isEmpty()))
+    val token = if (field.selection.collapsed && field.composition == null && canEditDraft)
         findEmojiToken(field.text, field.selection.end) else null
     val suggestions = remember(catalog, token?.query) { token?.let { catalog?.suggestions(it.query) }.orEmpty() }
     fun currentField(): TextFieldValue {
@@ -1287,7 +1290,7 @@ private fun MessageComposer(
         return if (latest == renderedValue) field else latest
     }
     fun applyValue(value: TextFieldValue) {
-        if (value.text.length > 5000 || !inputEnabled) return
+        if (value.text.length > 5000 || !canEditDraft) return
         val previousText = currentField().text
         editingValue = value
         if (value.text != previousText) onValueChange(value.text)
@@ -1328,7 +1331,7 @@ private fun MessageComposer(
         }
     }
     val panelEligible = when (shownPanel) {
-        ComposerPanel.Emoji -> inputEnabled
+        ComposerPanel.Emoji -> canKeepInputOpen
         ComposerPanel.Attachments -> hasAttachmentAction
         null -> false
     }
@@ -1340,7 +1343,7 @@ private fun MessageComposer(
     val inputColor = if (darkTheme) scheme.onSurface else ChatsCharcoal
     val cursorColor = if (darkTheme) ChatsDarkAccent else ChatsTeal
     val textStyle = MaterialTheme.typography.bodyLarge.copy(
-        color = if (inputEnabled) inputColor else inputColor.copy(alpha = 0.6f),
+        color = if (canEditDraft) inputColor else inputColor.copy(alpha = 0.6f),
     )
     val mediaButtons: @Composable () -> Unit = {
         val attachmentLabel = stringResource(
@@ -1393,7 +1396,7 @@ private fun MessageComposer(
                     BasicTextField(
                         value = field,
                         onValueChange = ::applyTypedValue,
-                        enabled = inputEnabled,
+                        enabled = canEditDraft,
                         modifier = Modifier.fillMaxWidth(),
                         textStyle = textStyle,
                         cursorBrush = SolidColor(cursorColor),
@@ -1469,7 +1472,7 @@ private fun MessageComposer(
                             ComposerActionButton(
                                 if (emojiVisible) ComposerGlyph.Keyboard else ComposerGlyph.Emoji,
                                 toggleLabel,
-                                inputEnabled,
+                                canKeepInputOpen,
                             ) {
                                 if (panel == ComposerPanel.Emoji) {
                                     closePanel(hideKeyboard = false)
@@ -1482,7 +1485,7 @@ private fun MessageComposer(
                             BasicTextField(
                                 value = field,
                                 onValueChange = ::applyTypedValue,
-                                enabled = inputEnabled,
+                                enabled = canKeepInputOpen,
                                 modifier = Modifier
                                     .weight(1f)
                                     .focusRequester(inputFocus)
