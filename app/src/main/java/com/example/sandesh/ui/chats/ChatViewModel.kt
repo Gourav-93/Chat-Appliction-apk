@@ -16,21 +16,31 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.auth.SessionSignalRConnectionState
+import com.example.sandesh.data.messages.MessageHistoryCacheRevision
 import com.example.sandesh.data.messages.MessageHistoryResult
+import com.example.sandesh.data.messages.rejectsCachedHistory
 import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.MessageSendResult
 import com.example.sandesh.data.auth.ContentRevision
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 internal const val MessageHistoryPageSize = 30
+private const val RetainedHistoryLimit = 8
+internal const val RecentHistoryPrewarmLimit = 3
+private const val RetainedMessagesPerChat = 300
+private const val SavedHistoryNotice = "Offline - showing saved history. Reconnect to update."
 
 internal data class ChatSelection(
     val conversationId: Int,
@@ -39,7 +49,9 @@ internal data class ChatSelection(
     val participantMobileNumber: String?,
     val isLocked: Boolean,
     val isArchived: Boolean,
-)
+) {
+    val isNormal: Boolean get() = !isLocked && !isArchived
+}
 
 internal data class ChatHistoryState(
     val messages: List<ChatMessage> = emptyList(),
@@ -51,6 +63,7 @@ internal data class ChatHistoryState(
     val failedPage: Int? = null,
     val restricted: Boolean = false,
     val fromCache: Boolean = false,
+    val isRefreshing: Boolean = false,
 )
 
 internal fun interface MessageHistoryGateway {
@@ -60,6 +73,11 @@ internal fun interface MessageHistoryGateway {
         pageNumber: Int,
         pageSize: Int,
     ): MessageHistoryResult
+
+    fun cacheRevision(session: SessionRecord): MessageHistoryCacheRevision? = null
+    suspend fun readCached(
+        session: SessionRecord, conversationId: Int, revision: MessageHistoryCacheRevision,
+    ): List<ChatMessage>? = null
 }
 
 internal fun interface MessageSendGateway {
@@ -101,6 +119,8 @@ internal data class LocationSendState(
     val error: String? = null,
 )
 
+private class PendingHistoryRead(val conversationId: Int, val completion: Deferred<Unit>)
+
 private class LocationSendAttempt(
     val clientMessageId: UUID,
     val point: SharedLocation,
@@ -126,6 +146,16 @@ internal class ChatViewModel(
     private var gateway: MessageHistoryGateway? = null
     private var requestJob: Job? = null
     private var requestGeneration = 0L
+    private val retainedHistory = LinkedHashMap<Int, List<ChatMessage>>(RetainedHistoryLimit, 0.75f, true)
+    private var retainedHistoryOwner: SessionRecord? = null
+    private var retainedHistoryRevision: MessageHistoryCacheRevision? = null
+    private var displayedHistoryRevision: MessageHistoryCacheRevision? = null
+    private val prewarmAttempts = mutableSetOf<Int>()
+    private var pendingHistoryRead: PendingHistoryRead? = null
+    private var historyReadGeneration = 0L
+    private var openingJob: Job? = null
+    var openingConversationId by mutableStateOf<Int?>(null)
+        private set
     private var previousConnectionState = SessionSignalRConnectionState.Disconnected
     private var refreshWhenIdle = false
     private var lastRevision: ContentRevision? = null
@@ -593,6 +623,123 @@ internal class ChatViewModel(
         actions = MessageActionState()
     }
 
+    private fun scopeRetainedHistory(session: SessionRecord, revision: MessageHistoryCacheRevision?) {
+        if (retainedHistoryOwner === session && retainedHistoryRevision == revision) return
+        cancelHistoryRead()
+        retainedHistory.clear()
+        prewarmAttempts.clear()
+        retainedHistoryOwner = session
+        retainedHistoryRevision = revision
+    }
+
+    private fun cancelHistoryRead() {
+        historyReadGeneration++
+        pendingHistoryRead?.completion?.cancel()
+        pendingHistoryRead = null
+    }
+
+    private fun retainHistory(conversationId: Int, messages: List<ChatMessage>) {
+        retainedHistory[conversationId] = messages.takeLast(RetainedMessagesPerChat)
+        if (retainedHistory.size > RetainedHistoryLimit) retainedHistory.remove(retainedHistory.keys.first())
+    }
+
+    private fun retainOpenHistory() {
+        val session = boundSession ?: return
+        val selected = selection?.takeIf { it.isNormal } ?: return
+        val revision = displayedHistoryRevision ?: return
+        if (history.restricted || gateway?.cacheRevision(session) != revision) return
+        scopeRetainedHistory(session, revision)
+        retainHistory(selected.conversationId, history.messages)
+    }
+
+    suspend fun prewarmRecentHistory(
+        session: SessionRecord,
+        conversationIds: List<Int>,
+        historyGateway: MessageHistoryGateway,
+        isEligible: (Int) -> Boolean,
+    ) {
+        val revision = historyGateway.cacheRevision(session) ?: return
+        scopeRetainedHistory(session, revision)
+        val caller = currentCoroutineContext()[Job]
+        for (id in conversationIds.take(RecentHistoryPrewarmLimit)) {
+            if (selection != null || openingConversationId != null ||
+                historyGateway.cacheRevision(session) != revision || prewarmAttempts.size >= RecentHistoryPrewarmLimit
+            ) return
+            if (!isEligible(id) || id in retainedHistory || !prewarmAttempts.add(id)) continue
+            prepareHistory(session, id, revision, historyGateway, prioritize = false) { caller?.isActive != false && isEligible(id) }
+        }
+    }
+
+    private suspend fun prepareHistory(
+        session: SessionRecord,
+        conversationId: Int,
+        revision: MessageHistoryCacheRevision,
+        historyGateway: MessageHistoryGateway,
+        prioritize: Boolean,
+        isEligible: () -> Boolean,
+    ) {
+        if (retainedHistoryOwner !== session || retainedHistoryRevision != revision ||
+            conversationId in retainedHistory || !isEligible()
+        ) return
+
+        val pending = pendingHistoryRead?.takeIf { it.conversationId == conversationId } ?: run {
+            if (pendingHistoryRead != null && !prioritize) return
+            cancelHistoryRead()
+            val generation = historyReadGeneration
+            val completion = requestScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val messages = try {
+                        historyGateway.readCached(session, conversationId, revision)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    currentCoroutineContext().ensureActive()
+                    // A prepared read never replaces history accepted while the disk read was running.
+                    if (messages != null && generation == historyReadGeneration &&
+                        historyGateway.cacheRevision(session) == revision && isEligible() &&
+                        conversationId !in retainedHistory
+                    ) retainHistory(conversationId, messages)
+                } finally {
+                    if (generation == historyReadGeneration) pendingHistoryRead = null
+                }
+            }
+            PendingHistoryRead(conversationId, completion).also { pendingHistoryRead = it }
+        }
+        try {
+            pending.completion.await()
+        } catch (_: CancellationException) {
+            // A higher-priority read can supersede this work without cancelling its caller.
+            currentCoroutineContext().ensureActive()
+        }
+    }
+
+    fun cancelPendingConversationOpen() {
+        val id = openingConversationId ?: return
+        val job = openingJob
+        openingJob = null
+        openingConversationId = null
+        job?.cancel()
+        if (pendingHistoryRead?.conversationId == id) cancelHistoryRead()
+    }
+
+    fun observeHistoryCacheRevision(session: SessionRecord, revision: MessageHistoryCacheRevision?) {
+        scopeRetainedHistory(session, revision)
+        if (boundSession !== session || !history.fromCache ||
+            displayedHistoryRevision == null || displayedHistoryRevision == revision
+        ) return
+
+        // Revocation covers a cached conversation already on screen as well as retained entries.
+        requestJob?.cancel()
+        requestJob = null
+        requestGeneration++
+        refreshWhenIdle = false
+        displayedHistoryRevision = null
+        history = ChatHistoryState(failedPage = 1, error = "Chat access changed. Please refresh.")
+        refreshHistory()
+    }
+
     fun observeContentRevision(session: SessionRecord, revision: ContentRevision) {
         bindSession(session)
         val previous = lastRevision
@@ -600,6 +747,8 @@ internal class ChatViewModel(
         if (previous == null || previous == revision) return
         if (previous.sensitiveVersion != revision.sensitiveVersion) {
             // Conservative: a lock/clear/delete event may invalidate currently visible data.
+            displayedHistoryRevision = null
+            retainedHistory.clear()
             closeConversation()
             drafts.clear()
             locationSends.clear()
@@ -612,7 +761,7 @@ internal class ChatViewModel(
         if (selection == null || history.restricted ||
             previousConnectionState != SessionSignalRConnectionState.Connected) return
         if (requestJob?.isActive == true) refreshWhenIdle = true
-        else loadPage(pageNumber = 1, retainMessages = history.messages.isNotEmpty())
+        else loadPage(pageNumber = 1, retainMessages = history.fromCache || history.messages.isNotEmpty())
     }
 
     fun bindSession(session: SessionRecord) {
@@ -637,6 +786,7 @@ internal class ChatViewModel(
         conversation: ConversationSummary,
         historyGateway: MessageHistoryGateway,
         privacyAuthorized: Boolean = false,
+        canOpen: () -> Boolean = { true },
     ) {
         val next = ChatSelection(
             conversationId = conversation.conversationId,
@@ -646,8 +796,48 @@ internal class ChatViewModel(
             isLocked = conversation.isLocked,
             isArchived = conversation.isArchived,
         )
-        if (selection == next && boundSession === session) return
+        if (!canOpen()) return
+        if (selection == next && boundSession === session) {
+            cancelPendingConversationOpen()
+            return
+        }
+        if (openingConversationId == next.conversationId && retainedHistoryOwner === session) return
+        cancelPendingConversationOpen()
+        val revision = historyGateway.cacheRevision(session)
+        scopeRetainedHistory(session, revision)
+        if (!next.isNormal || revision == null || next.conversationId in retainedHistory) {
+            if (pendingHistoryRead != null) cancelHistoryRead()
+            publishConversation(session, next, historyGateway, privacyAuthorized)
+            return
+        }
 
+        // Keep the current destination visible until this local lookup completes.
+        openingConversationId = next.conversationId
+        val job = requestScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                prepareHistory(session, next.conversationId, revision, historyGateway, prioritize = true, isEligible = canOpen)
+                currentCoroutineContext().ensureActive()
+                if (canOpen() && historyGateway.cacheRevision(session) == revision) {
+                    publishConversation(session, next, historyGateway, privacyAuthorized)
+                }
+            } finally {
+                if (openingJob === currentCoroutineContext()[Job]) {
+                    openingJob = null
+                    openingConversationId = null
+                }
+            }
+        }
+        openingJob = job
+        job.start()
+    }
+
+    private fun publishConversation(
+        session: SessionRecord,
+        next: ChatSelection,
+        historyGateway: MessageHistoryGateway,
+        privacyAuthorized: Boolean,
+    ) {
+        retainOpenHistory()
         bindSession(session)
         stopSend()
         stopLocationSend(keepPending = selection?.isLocked == false)
@@ -667,15 +857,22 @@ internal class ChatViewModel(
             drafts.remove(next.conversationId)
             locationSends.remove(next.conversationId)
         }
-        history = if (next.isLocked && !privateAuthorized) {
-            ChatHistoryState(restricted = true)
-        } else {
-            ChatHistoryState()
+        val revision = historyGateway.cacheRevision(session)
+        scopeRetainedHistory(session, revision)
+        val saved = if (next.isNormal && revision != null) retainedHistory[next.conversationId] else null
+        displayedHistoryRevision = revision.takeIf { saved != null }
+        history = when {
+            next.isLocked && !privateAuthorized -> ChatHistoryState(restricted = true)
+            saved != null -> ChatHistoryState(messages = saved, fromCache = true, failedPage = 1)
+            else -> ChatHistoryState()
         }
-        if (!next.isLocked || privateAuthorized) loadPage(pageNumber = 1, retainMessages = false)
+        if (!history.restricted) loadPage(pageNumber = 1, retainMessages = saved != null)
     }
 
     fun closeConversation() {
+        cancelPendingConversationOpen()
+        retainOpenHistory()
+        displayedHistoryRevision = null
         stopSend()
         stopLocationSend(keepPending = selection?.isLocked == false)
         stopMutation()
@@ -698,6 +895,11 @@ internal class ChatViewModel(
         closeConversation()
         boundUserId = null
         boundToken = null
+        cancelHistoryRead()
+        retainedHistory.clear()
+        prewarmAttempts.clear()
+        retainedHistoryOwner = null
+        retainedHistoryRevision = null
         drafts.clear()
         locationSends.clear()
         locationSendOwner = null
@@ -710,7 +912,7 @@ internal class ChatViewModel(
         if (requestJob?.isActive == true || (current.isLocked && !privateAuthorized)) return
         val page = history.failedPage
             ?: if (history.loadedPage > 0) history.loadedPage + 1 else 1
-        loadPage(pageNumber = page, retainMessages = history.messages.isNotEmpty())
+        loadPage(pageNumber = page, retainMessages = history.fromCache || history.messages.isNotEmpty())
     }
 
     fun loadOlder() {
@@ -742,10 +944,12 @@ internal class ChatViewModel(
         if (requestJob?.isActive == true) return
 
         val generation = ++requestGeneration
+        val cacheRevision = if (currentSelection.isNormal) currentGateway.cacheRevision(session) else null
         history = history.copy(
             messages = if (retainMessages) history.messages else emptyList(),
             isLoading = pageNumber == 1 && !retainMessages,
-            isLoadingOlder = pageNumber > 1 || retainMessages,
+            isLoadingOlder = pageNumber > 1 || (retainMessages && !history.fromCache),
+            isRefreshing = pageNumber == 1 && retainMessages,
             error = null,
             failedPage = null,
             restricted = false,
@@ -760,6 +964,22 @@ internal class ChatViewModel(
                     MessageHistoryPageSize,
                 )
                 if (!owns(generation, session, currentSelection)) return@launch
+                if (result != MessageHistoryResult.Restricted && cacheRevision != null &&
+                    currentGateway.cacheRevision(session) != cacheRevision
+                ) {
+                    observeHistoryCacheRevision(session, currentGateway.cacheRevision(session))
+                    if (owns(generation, session, currentSelection)) {
+                        history = history.copy(isLoading = false, isLoadingOlder = false, isRefreshing = false, failedPage = pageNumber,
+                            error = "Chat access changed. Please refresh.")
+                    }
+                    return@launch
+                }
+
+                if (pageNumber == 1 && currentSelection.isNormal && result.rejectsCachedHistory) {
+                    retainedHistory.remove(currentSelection.conversationId)
+                    displayedHistoryRevision = null
+                    if (history.fromCache) history = ChatHistoryState()
+                }
 
                 history = when (result) {
                     is MessageHistoryResult.Success -> {
@@ -802,15 +1022,18 @@ internal class ChatViewModel(
                         messages = result.messages,
                         fromCache = true,
                         failedPage = 1,
-                        error = "Offline - showing saved history. Reconnect to update.",
+                        error = SavedHistoryNotice,
                     )
                     MessageHistoryResult.Disconnected -> history.copy(
                         isLoading = false,
                         isLoadingOlder = false,
-                        error = "Live connection is unavailable. Reconnect and try again.",
+                        isRefreshing = false,
+                        error = if (history.fromCache) SavedHistoryNotice else "Live connection is unavailable. Reconnect and try again.",
                         failedPage = pageNumber,
                     )
                     MessageHistoryResult.Restricted -> {
+                        displayedHistoryRevision = null
+                        retainedHistory.clear()
                         stopSend()
                         stopLocationSend(keepPending = false)
                         updateComposer(ComposerState())
@@ -819,15 +1042,21 @@ internal class ChatViewModel(
                     is MessageHistoryResult.InvalidRequest -> history.copy(
                         isLoading = false,
                         isLoadingOlder = false,
+                        isRefreshing = false,
                         error = result.message,
                         failedPage = pageNumber,
                     )
                     is MessageHistoryResult.Failure -> history.copy(
                         isLoading = false,
                         isLoadingOlder = false,
-                        error = result.message,
+                        isRefreshing = false,
+                        error = if (history.fromCache && result.allowCached) SavedHistoryNotice else result.message,
                         failedPage = pageNumber,
                     )
+                }
+                if (result is MessageHistoryResult.Success) {
+                    displayedHistoryRevision = cacheRevision
+                    retainOpenHistory()
                 }
             } finally {
                 if (generation == requestGeneration) {
@@ -838,7 +1067,7 @@ internal class ChatViewModel(
                         !history.restricted
                     ) {
                         refreshWhenIdle = false
-                        loadPage(pageNumber = 1, retainMessages = history.messages.isNotEmpty())
+                        loadPage(pageNumber = 1, retainMessages = history.fromCache || history.messages.isNotEmpty())
                     }
                 }
             }

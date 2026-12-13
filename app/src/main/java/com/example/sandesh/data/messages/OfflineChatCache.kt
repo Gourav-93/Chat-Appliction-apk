@@ -38,6 +38,12 @@ private const val MaxCacheBytes = 64L * 1024 * 1024
 private const val MaxHistories = 100
 private val diskLock = Any()
 
+internal data class MessageHistoryCacheRevision(val sensitiveRevision: Long, val cacheRevision: Long)
+
+internal val MessageHistoryResult.rejectsCachedHistory: Boolean
+    get() = this is MessageHistoryResult.InvalidRequest ||
+        (this is MessageHistoryResult.Failure && !allowCached)
+
 /** Encrypted, bounded snapshots of normal chats already fetched from the server. */
 internal class OfflineChatCache(context: Context, storageName: String = "sandesh-offline-v1") {
     init { require(storageName.matches(Regex("[a-zA-Z0-9-]{1,80}"))) }
@@ -139,9 +145,16 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             ?.let { decodeMessages(it, conversationId, ticket.session.userId) }
     }
 
-    suspend fun saveHistory(ticket: Ticket, conversationId: Int, page: Int, messages: List<ChatMessage>) {
+    suspend fun saveHistory(
+        ticket: Ticket, conversationId: Int, page: Int, messages: List<ChatMessage>,
+        isLatest: () -> Boolean = { true },
+    ) {
+        val context = kotlin.coroutines.coroutineContext
+        val canCommit = { context.isActive && isLatest() }
         access(ticket) { dir ->
-            if (page !in 1..MaxPages || !knownNormalConversation(dir, ticket, conversationId)) return@access null
+            if (!canCommit() || page !in 1..MaxPages || !knownNormalConversation(dir, ticket, conversationId)) {
+                return@access null
+            }
             if (messages.any { it.conversationId != conversationId || !belongsTo(it, ticket.session.userId) }) return@access null
             val name = "history-$conversationId"
             // A successful first page is authoritative. Do not retain deleted/cleared older content.
@@ -153,14 +166,20 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             val values = JSONArray()
             combined.forEach { values.put(encodeMessage(it)) }
             val snapshot = JSONObject().put("page", maxOf(old?.optInt("page") ?: 0, page)).put("messages", values)
-            write(dir, ticket, name, snapshot.toString())
-            pruneHistories(dir)
+            if (write(dir, ticket, name, snapshot.toString(), canCommit)) {
+                pruneHistories(dir)
+            }
             Unit
         }
     }
 
-    suspend fun removeHistory(ticket: Ticket, conversationId: Int) {
-        access(ticket) { dir -> atomic(dir, "history-$conversationId").delete(); Unit }
+    suspend fun removeHistory(ticket: Ticket, conversationId: Int, isLatest: () -> Boolean) {
+        val context = kotlin.coroutines.coroutineContext
+        access(ticket) { dir ->
+            if (context.isActive && isLatest() && isCurrent(ticket)) {
+                atomic(dir, "history-$conversationId").delete()
+            }
+        }
     }
 
     suspend fun updateEditedMessage(ticket: Ticket, edited: ChatMessage) {

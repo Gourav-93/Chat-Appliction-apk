@@ -1,8 +1,9 @@
 /*
- * SendOtpViewModel coordinates OTP sign-in, session restoration, and logout.
+ * Coordinates OTP sign-in, session ownership, and authorized offline cache writes.
  */
 package com.example.sandesh.ui.auth
 
+import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.SharedLocation
 
@@ -22,9 +23,11 @@ import com.example.sandesh.data.auth.SessionRevalidation
 import com.example.sandesh.data.auth.SessionSignalRConnectionState
 import com.example.sandesh.data.auth.SessionSignalRCoordinator
 import com.example.sandesh.data.auth.SessionSignalROwner
+import com.example.sandesh.data.messages.MessageHistoryCacheRevision
 import com.example.sandesh.data.messages.MessageHistoryResult
 import com.example.sandesh.data.messages.MessageMutationResult
 import com.example.sandesh.data.messages.OfflineChatCache
+import com.example.sandesh.data.messages.rejectsCachedHistory
 import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.data.conversations.ConversationActionResult
 import com.example.sandesh.data.conversations.ConversationSection
@@ -149,6 +152,7 @@ internal class SendOtpViewModel(
     // Retiring disk access also retires any saved rows already visible in the dashboard.
     var dashboardCacheRevision by mutableLongStateOf(0L)
         private set
+    private var dashboardCacheWrite: Job? = null
     val chatActivity = signalRCoordinator.activity
     private var chatForeground = false
 
@@ -735,6 +739,8 @@ internal class SendOtpViewModel(
     }
 
     private fun retireOfflineCache() {
+        dashboardCacheWrite?.cancel()
+        dashboardCacheWrite = null
         preparedDashboard = null
         preparingRestoredDashboard = false
         offlineCache?.retire()
@@ -743,6 +749,8 @@ internal class SendOtpViewModel(
     }
 
     private fun invalidateOfflineContents() {
+        dashboardCacheWrite?.cancel()
+        dashboardCacheWrite = null
         preparedDashboard = null
         offlineCache?.invalidateContents()
         dashboardCacheRevision++
@@ -826,8 +834,15 @@ internal class SendOtpViewModel(
                 !com.example.sandesh.data.privacy.PrivacyMemory.active(session)
 
         if (current.session !== session || !isLatest()) return
-        val ticket = withContext(Dispatchers.IO) { cache.ticket(session) } ?: return
-        cache.saveConversations(ticket, pages, ::isLatest)
+        // An accepted Normal-list write also authorizes history storage. Finish it if navigation cancels the list.
+        dashboardCacheWrite?.cancel()
+        val write = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            val ticket = withContext(Dispatchers.IO) { cache.ticket(session) } ?: return@launch
+            cache.saveConversations(ticket, pages, ::isLatest)
+        }
+        dashboardCacheWrite = write
+        write.start()
+        write.join()
     }
 
     suspend fun performConversationAction(
@@ -847,47 +862,80 @@ internal class SendOtpViewModel(
         return result
     }
 
+    fun messageHistoryCacheRevision(session: SessionRecord): MessageHistoryCacheRevision? {
+        val revision = contentRevision.value.sensitiveVersion
+        if (!ownsOfflineRequest(session, revision) || com.example.sandesh.data.privacy.PrivacyMemory.active(session)) {
+            return null
+        }
+        return MessageHistoryCacheRevision(revision, dashboardCacheRevision)
+    }
+
+    suspend fun readCachedMessageHistory(
+        session: SessionRecord, conversationId: Int, revision: MessageHistoryCacheRevision,
+    ): List<ChatMessage>? {
+        checkSessionExpiration()
+        val cache = offlineCache ?: return null
+        if (messageHistoryCacheRevision(session) != revision) return null
+        cache.observeSensitiveRevision(revision.sensitiveRevision)
+        val ticket = withContext(Dispatchers.IO) { cache.ticket(session) } ?: return null
+        // Prewarming and explicit opens use the same encrypted Normal membership and ticket checks.
+        if (messageHistoryCacheRevision(session) != revision || !cache.isCurrent(ticket)) return null
+        val messages = cache.readHistory(ticket, conversationId)
+        currentCoroutineContext().ensureActive()
+        return messages.takeIf { messageHistoryCacheRevision(session) == revision && cache.isCurrent(ticket) }
+    }
+
     suspend fun loadMessageHistory(
         expectedSession: SessionRecord,
         conversationId: Int,
         pageNumber: Int,
-        pageSize: Int
+        pageSize: Int,
+        cacheNormalHistory: Boolean,
     ): MessageHistoryResult {
         checkSessionExpiration()
-        val revision = contentRevision.value.sensitiveVersion
-        if (!ownsOfflineRequest(expectedSession, revision)) return MessageHistoryResult.Disconnected
+        val revision = contentRevision.value
+        val cacheRevision = dashboardCacheRevision
+        fun ownsRequest() = ownsOfflineRequest(expectedSession, revision.sensitiveVersion) &&
+            dashboardCacheRevision == cacheRevision
+        if (!ownsRequest()) return MessageHistoryResult.Disconnected
         val cache = offlineCache
-        cache?.observeSensitiveRevision(revision)
-        val privateRequest = com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)
-        val ticket = if (privateRequest) null else cache?.ticket(expectedSession)
+        cache?.observeSensitiveRevision(revision.sensitiveVersion)
+        val historyRevision = if (cacheNormalHistory) messageHistoryCacheRevision(expectedSession) else null
+
         val result = signalRCoordinator.requestMessages(
             signalROwner(expectedSession), conversationId, pageNumber, pageSize
         )
         currentCoroutineContext().ensureActive()
-        if (!ownsOfflineRequest(expectedSession, revision)) return MessageHistoryResult.Disconnected
-        val response = when (result) {
-            is MessageHistoryResult.Success -> {
-                if (cache != null && ticket != null) cache.saveHistory(ticket, conversationId, pageNumber, result.messages)
-                result
-            }
-            MessageHistoryResult.Restricted -> {
-                // Do not keep dashboard previews or history after access is denied.
-                invalidateOfflineContents()
-                result
-            }
-            MessageHistoryResult.Disconnected -> {
-                if (pageNumber == 1 && cache != null && ticket != null) {
-                    cache.readHistory(ticket, conversationId)?.let { MessageHistoryResult.Cached(it) } ?: result
-                } else result
-            }
-            is MessageHistoryResult.Failure -> {
-                if (result.allowCached && pageNumber == 1 && cache != null && ticket != null) {
-                    cache.readHistory(ticket, conversationId)?.let { MessageHistoryResult.Cached(it) } ?: result
-                } else result
-            }
-            else -> result
+        if (!ownsOfflineRequest(expectedSession, revision.sensitiveVersion)) return MessageHistoryResult.Disconnected
+        if (result == MessageHistoryResult.Restricted) {
+            // Do not keep dashboard previews or history after access is denied.
+            invalidateOfflineContents()
+            return result
         }
-        return if (ownsOfflineRequest(expectedSession, revision)) response else MessageHistoryResult.Disconnected
+        if (!ownsRequest()) return MessageHistoryResult.Disconnected
+
+        if (pageNumber == 1 && result.rejectsCachedHistory && cache != null && historyRevision != null) {
+            // Retire only this snapshot so reopening the chat cannot replay a refused fallback.
+            fun canDiscard() = messageHistoryCacheRevision(expectedSession) == historyRevision
+            val ticket = withContext(Dispatchers.IO) { cache.ticket(expectedSession) }
+            if (ticket != null) cache.removeHistory(ticket, conversationId, ::canDiscard)
+        }
+
+        if (result is MessageHistoryResult.Success && cache != null && historyRevision != null) {
+            fun canSave() = messageHistoryCacheRevision(expectedSession) == historyRevision &&
+                contentRevision.value == revision
+            // A fast history response may finish before the Normal dashboard membership reaches disk.
+            while (canSave()) {
+                val write = dashboardCacheWrite ?: break
+                write.join()
+                if (dashboardCacheWrite === write) break
+            }
+            if (canSave()) {
+                val ticket = withContext(Dispatchers.IO) { cache.ticket(expectedSession) }
+                if (ticket != null) cache.saveHistory(ticket, conversationId, pageNumber, result.messages, ::canSave)
+            }
+        }
+        return if (ownsRequest()) result else MessageHistoryResult.Disconnected
     }
 
     suspend fun sendTextMessage(
