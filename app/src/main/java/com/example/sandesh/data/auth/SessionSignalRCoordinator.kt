@@ -1,3 +1,4 @@
+// Owns the authenticated SignalR lifecycle and dispatches events for the current session.
 package com.example.sandesh.data.auth
 
 import com.example.sandesh.model.SharedLocation
@@ -164,7 +165,8 @@ internal class SessionSignalRCoordinator(
     private val connectionFactory: SessionSignalRConnectionFactory =
         DefaultSessionSignalRConnectionFactory,
     reconnectDelaysMillis: LongArray = DefaultReconnectDelaysMillis,
-    dispatcher: CoroutineDispatcher = Dispatchers.IO
+    dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onMessageDeleted: (SessionSignalROwner, Int, Int) -> Unit = { _, _, _ -> },
 ) {
     private val reconnectDelays = reconnectDelaysMillis.copyOf()
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -324,7 +326,11 @@ internal class SessionSignalRCoordinator(
 
     private fun resetActivity() {
         failedDeliveryIds.clear()
-        mutableActivity.value = ChatActivitySnapshot(presenceRevision = mutableActivity.value.presenceRevision + 1)
+        val previous = mutableActivity.value
+        mutableActivity.value = ChatActivitySnapshot(
+            presenceRevision = previous.presenceRevision + 1,
+            presenceInvalidationRevision = previous.presenceInvalidationRevision + 1,
+        )
     }
 
     private fun currentConnection(expectedOwner: SessionSignalROwner): SessionSignalRConnection? =
@@ -471,9 +477,12 @@ internal class SessionSignalRCoordinator(
                                 owner?.matches(expectedOwner) == true) {
                                 val snapshot = mutableActivity.value
                                 when (received) {
-                                    is ChatActivityEvent.Edited,
-                                    is ChatActivityEvent.DeletedForMe,
-                                    is ChatActivityEvent.DeletedForEveryone -> Unit
+                                    is ChatActivityEvent.Edited -> Unit
+                                    // Retire local image previews even if their conversation is offscreen.
+                                    is ChatActivityEvent.DeletedForMe ->
+                                        onMessageDeleted(expectedOwner, received.conversationId, received.messageId)
+                                    is ChatActivityEvent.DeletedForEveryone ->
+                                        onMessageDeleted(expectedOwner, received.conversationId, received.messageId)
                                     is ChatActivityEvent.Incoming -> received.messages.forEach { message ->
                                         if (message.id > 0 && !message.isDeletedForEveryone &&
                                             message.receiverId.equals(expectedOwner.userId, true) &&
@@ -508,8 +517,21 @@ internal class SessionSignalRCoordinator(
                                                     .associate { it.key to it.value })
                                         }
                                     }
+                                    is ChatActivityEvent.ParticipantPresenceChanged -> {
+                                        val participant = received.userId.lowercase()
+                                        val revision = snapshot.presenceRevision + 1
+                                        val revisions = (snapshot.participantPresenceRevisions - participant) + (participant to revision)
+                                        mutableActivity.value = snapshot.copy(
+                                            presenceRevision = revision,
+                                            participantPresenceRevisions = revisions.entries.toList().takeLast(128)
+                                                .associate { it.key to it.value },
+                                            typing = snapshot.typing.filterValues { !it.userId.equals(participant, true) },
+                                        )
+                                    }
                                     ChatActivityEvent.PresenceChanged -> mutableActivity.value = snapshot.copy(
-                                        presenceRevision = snapshot.presenceRevision + 1, typing = emptyMap()
+                                        presenceRevision = snapshot.presenceRevision + 1,
+                                        presenceInvalidationRevision = snapshot.presenceInvalidationRevision + 1,
+                                        typing = emptyMap(),
                                     )
                                 }
                             }

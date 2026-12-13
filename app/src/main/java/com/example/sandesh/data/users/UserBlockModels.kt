@@ -1,3 +1,4 @@
+// Defines blocking routes and the outcomes returned by the contact block API.
 package com.example.sandesh.data.users
 
 import java.util.UUID
@@ -7,7 +8,7 @@ internal data class BlockedContact(val userId: String, val userName: String, val
 internal sealed interface BlockResult<out T> {
     data class Success<T>(val value: T) : BlockResult<T>
     data object Unauthorized : BlockResult<Nothing>
-    data class Failure(val message: String) : BlockResult<Nothing>
+    data class Failure(val message: String, val accessDenied: Boolean = false) : BlockResult<Nothing>
 }
 
 internal object BlockRoutes {

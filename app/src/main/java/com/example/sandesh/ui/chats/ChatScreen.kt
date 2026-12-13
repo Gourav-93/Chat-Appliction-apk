@@ -14,6 +14,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import com.example.sandesh.data.attachments.ImagePreviewAccess
+import com.example.sandesh.data.attachments.ImagePreviewKey
+import com.example.sandesh.data.attachments.ImagePreviewSize
 import com.example.sandesh.model.contactDisplayName
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,7 +42,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,14 +74,11 @@ import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.conflate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -147,15 +146,6 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlinx.coroutines.launch
 
-private class TypingFooterAnchor(
-    val session: SessionRecord,
-    val conversationId: Int,
-    val messageId: Int,
-    val firstItemKey: Any,
-    val firstItemOffset: Int,
-    val viewportHeight: Int,
-)
-
 internal fun shouldAutoLoadOlder(
     firstVisibleItemIndex: Int,
     initialScrollComplete: Boolean,
@@ -180,6 +170,8 @@ internal fun ChatScreen(
     participantActivity: ParticipantActivity,
     receipts: Map<Int, MessageReceipt>,
     connected: Boolean,
+    messagingAuthorized: () -> Boolean,
+    ownsMediaSelection: () -> Boolean,
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onDiscardDraft: () -> Unit,
@@ -197,9 +189,10 @@ internal fun ChatScreen(
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
     mediaAuthorized: () -> Boolean,
+    imageCache: ImagePreviewAccess?,
     locationSnapshotsForeground: Boolean,
     locationMessageAuthorized: (ChatMessage) -> Boolean,
-    onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Unit,
+    onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Boolean,
     onRemoveAttachment: (String) -> Unit,
     onSendLocation: (com.example.sandesh.model.SharedLocation) -> Boolean,
     onRetryLocation: () -> Unit,
@@ -235,7 +228,8 @@ internal fun ChatScreen(
 
     val displayName = contactDisplayName(selection.participantName, selection.participantMobileNumber, contactAlias)
     var mediaBusy by remember(session, selection.conversationId) { mutableStateOf(false) }
-    val listState = rememberLazyListState()
+    // In reverse layout, index zero is the latest message and its lower edge stays anchored as media loads.
+    val listState = key(session, selection.conversationId) { rememberLazyListState() }
     // Protected chats never request third-party tiles for their message coordinates.
     val locationSnapshots = remember(session, selection.conversationId, selection.isLocked, history.restricted) {
         if (selection.isLocked || history.restricted) null else LocationMapSnapshots()
@@ -256,101 +250,142 @@ internal fun ChatScreen(
                 try {
                     when (val result = setBlocked(desired)) {
                         is BlockResult.Success -> blockControl.blocked = result.value
-                        is BlockResult.Failure -> { blockControl.blocked = null; blockControl.error = result.message }
-                        BlockResult.Unauthorized -> blockControl.blocked = null
+                        is BlockResult.Failure -> {
+                            blockControl.blocked = null
+                            if (result.accessDenied) blockControl.accessDenied = true
+                            blockControl.error = result.message
+                        }
+                        BlockResult.Unauthorized -> {
+                            blockControl.blocked = null
+                            blockControl.accessDenied = true
+                        }
                     }
                 } finally { blockControl.busy = false; blockControl.refresh++ }
             }
         })
     }
     LaunchedEffect(canChangeBlock) { if (!canChangeBlock) blockControl.pending = null }
-    LaunchedEffect(blockControl.canCompose) { if (!blockControl.canCompose) mediaBusy = false }
     val context = LocalContext.current
     val clipboard = remember(context) {
         context.getSystemService(android.content.ClipboardManager::class.java)
     }
-    val scrollCompleteState = if (selection.isLocked) remember(selection.conversationId) { mutableStateOf(false) }
-    else rememberSaveable(selection.conversationId) { mutableStateOf(false) }
-    var initialScrollComplete by scrollCompleteState
-    val previousIdState = if (selection.isLocked) remember(selection.conversationId) { mutableStateOf<Int?>(null) }
-    else rememberSaveable(selection.conversationId) { mutableStateOf<Int?>(null) }
-    var previousLastId by previousIdState
-    var pendingJumpId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
-    var highlightedMessageId by remember(session, selection.conversationId) { mutableStateOf<Int?>(null) }
-    var replyScrollJob by remember(session, selection.conversationId) { mutableStateOf<Job?>(null) }
-    var typingAnchor by remember(session, selection.conversationId) { mutableStateOf<TypingFooterAnchor?>(null) }
+    var previousLatest by remember(listState) { mutableStateOf<ChatMessage?>(null) }
+    var pendingJumpId by remember(listState) { mutableStateOf<Int?>(null) }
+    var highlightedMessageId by remember(listState) { mutableStateOf<Int?>(null) }
+    var replyScrollJob by remember(listState) { mutableStateOf<Job?>(null) }
+    DisposableEffect(listState) { onDispose { replyScrollJob?.cancel() } }
+    val paginationLoading = history.isLoadingOlder && !history.isRefreshing
+    val historyLoading = history.isLoading || history.isLoadingOlder || history.isRefreshing
+    val latestMessage = history.messages.lastOrNull()
 
-    LaunchedEffect(history.messages.lastOrNull()?.id, history.isLoading) {
-        val last = history.messages.lastOrNull()
-        if (!history.isLoading && last != null) {
-            val nearBottom = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let {
-                it >= listState.layoutInfo.totalItemsCount - 3
-            } ?: true
-            val shouldScroll = !initialScrollComplete || (previousLastId != last.id &&
-                    (nearBottom || last.senderId.equals(session.userId, ignoreCase = true)))
-            previousLastId = last.id
-            if (shouldScroll) {
-                typingAnchor = null
-                val prefixItems =
-                    (if (history.hasMore || history.isLoadingOlder) 1 else 0) +
-                            (if (history.error != null) 1 else 0)
-                listState.scrollToItem(prefixItems + history.messages.lastIndex)
-                initialScrollComplete = true
-            }
-        }
+    LaunchedEffect(listState, latestMessage?.id) {
+        val previous = previousLatest
+        previousLatest = latestMessage
+        if (previous == null || latestMessage == null || previous.id == latestMessage.id ||
+            listState.isScrollInProgress || pendingJumpId != null || replyScrollJob?.isActive == true
+        ) return@LaunchedEffect
+
+        val advanced = latestMessage.sentAt > previous.sentAt ||
+            (latestMessage.sentAt == previous.sentAt && latestMessage.id > previous.id)
+        if (advanced && (listState.firstVisibleItemIndex <= 2 ||
+                latestMessage.senderId.equals(session.userId, ignoreCase = true))
+        ) listState.scrollToItem(0)
     }
 
     fun jumpToMessage(id: Int) {
-        // A reply owns the next scroll as soon as it is requested, even before its animation starts.
-        typingAnchor = null
+        // A reply owns the next scroll even before its animation starts.
         val index = history.messages.indexOfFirst { it.id == id }
         if (index < 0) {
-            if (history.hasMore && !history.isLoadingOlder) {
+            if (history.hasMore) {
                 pendingJumpId = id
-                onLoadOlder()
+                if (!historyLoading) onLoadOlder()
             } else {
                 android.widget.Toast.makeText(context, "Original message is unavailable.", android.widget.Toast.LENGTH_SHORT).show()
             }
             return
         }
-        // Date separators share their message item. The typing footer sits outside the list.
-        val prefix = (if (history.hasMore || history.isLoadingOlder) 1 else 0) + (if (history.error != null) 1 else 0)
+        // Status rows follow the messages in list order; dates share their message item.
+        replyScrollJob?.cancel()
         replyScrollJob = coroutineScope.launch {
-            listState.animateScrollToItem(prefix + index)
+            listState.animateScrollToItem(history.messages.lastIndex - index)
             highlightedMessageId = id
             delay(1_400L)
             if (highlightedMessageId == id) highlightedMessageId = null
         }
     }
 
-    LaunchedEffect(history.messages.map { it.id }, history.hasMore, history.isLoadingOlder, pendingJumpId) {
+    LaunchedEffect(history.messages, history.hasMore, historyLoading, pendingJumpId) {
         val target = pendingJumpId ?: return@LaunchedEffect
         if (history.messages.any { it.id == target }) {
             pendingJumpId = null
             jumpToMessage(target)
-        } else if (history.hasMore && !history.isLoadingOlder && history.error == null) {
+        } else if (history.hasMore && !historyLoading && history.error == null) {
             onLoadOlder()
-        } else if (!history.hasMore && !history.isLoadingOlder) {
+        } else if (!history.hasMore && !historyLoading) {
             pendingJumpId = null
             android.widget.Toast.makeText(context, "Original message is unavailable.", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 
-    LaunchedEffect(listState, history.hasMore, history.isLoadingOlder, history.isLoading, initialScrollComplete) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .collect { first ->
-                if (shouldAutoLoadOlder(
-                        first, initialScrollComplete, history.hasMore,
-                        history.isLoadingOlder || history.isLoading, history.error,
-                    )
-                ) onLoadOlder()
+    LaunchedEffect(listState, history.hasMore, historyLoading, history.error, pendingJumpId) {
+        snapshotFlow {
+            val layout = listState.layoutInfo
+            layout.visibleItemsInfo.maxOfOrNull { it.index }?.let { layout.totalItemsCount - 1 - it }
+        }.collect { distanceFromOldest ->
+            if (distanceFromOldest != null && pendingJumpId == null &&
+                shouldAutoLoadOlder(distanceFromOldest, true, history.hasMore, historyLoading, history.error)
+            ) onLoadOlder()
+        }
+    }
+    val messagesForImagePreload by rememberUpdatedState(history.messages)
+    LaunchedEffect(listState, imageCache) {
+        val cache = imageCache ?: return@LaunchedEffect
+        val diskMisses = LinkedHashSet<ImagePreviewKey>()
+        var previousFirst = 0
+        snapshotFlow {
+            val visible = listState.layoutInfo.visibleItemsInfo.filter { it.key is Int }
+            val range = if (visible.isEmpty()) IntRange.EMPTY
+                else visible.minOf { it.index }..visible.maxOf { it.index }
+            range to messagesForImagePreload
+        }.conflate().collect { (visible, messages) ->
+            // Finish nearby disk reads while keeping only the newest viewport update queued.
+            val indices = when {
+                visible.isEmpty() -> 0..5
+                visible.first < previousFirst -> (visible.first - 1) downTo (visible.first - 6).coerceAtLeast(0)
+                else -> (visible.last + 1)..(visible.last + 6)
             }
+            if (!visible.isEmpty()) previousFirst = visible.first
+
+            val candidates = indices.asSequence()
+                .mapNotNull { messages.getOrNull(messages.lastIndex - it) }
+                .filterNot { it.isDeletedForEveryone }
+                .flatMap { message ->
+                    message.attachments.asSequence()
+                        .filter { it.isImage && it.isAvailable != false }
+                        .map { ImagePreviewKey(message.conversationId, message.id, it) to it }
+                }
+                .filter { (key, _) -> key !in diskMisses && cache.peek(key, ImagePreviewSize.Inline) == null }
+                .take(2)
+
+            for ((key, item) in candidates) {
+                if (!visible.isEmpty() &&
+                    listState.firstVisibleItemIndex !in (visible.first - 6)..(visible.last + 6)
+                ) break
+                if (!cache.preloadInline(key, item)) {
+                    if (diskMisses.size == 32) diskMisses.remove(diskMisses.first())
+                    diskMisses.add(key)
+                }
+            }
+        }
     }
     val canRunConversationActions = connected && !history.fromCache && !history.isLoading && !history.isLoadingOlder &&
         !conversationActionBusy && !composer.sending && !mediaBusy && !actions.busy && !blockControl.busy
     // Block status represents isBlockedByMe; an unknown status must never enable messaging.
     val blockedByMe = blockControl.blocked == true
+    val messagingAvailable = messagingAuthorized()
+    // An eligible Normal chat can keep its local editor mounted while messaging is unavailable.
+    val canKeepLocalDraft = selection.isNormal && !contactActionsArchived && contactInfoAuthorized() &&
+        !blockedByMe && !blockControl.busy
     val canUnblock = blockedByMe && canChangeBlock && !conversationActionBusy
     val canDeleteBlockedChat = blockedByMe && canShowContactInfo && canRunConversationActions
     fun requestUnblock() {
@@ -383,6 +418,7 @@ internal fun ChatScreen(
             connected = connected,
             ownsContact = contactInfoAuthorized,
             authorized = mediaAuthorized,
+            imageCache = imageCache,
             onSave = onSaveContactAlias,
             onDismiss = ::closeContactInfo,
             onJump = { id ->
@@ -472,9 +508,7 @@ internal fun ChatScreen(
                                 val presence = participantActivity.presence
                                 val onlineStatus = "Online"
                                 val subtitle = when {
-                                    history.restricted || (selection.isLocked && !privacyAuthorized) -> null
-                                    history.fromCache -> "Offline - saved history"
-                                    !connected -> "Live connection unavailable"
+                                    history.restricted || !connected || (selection.isLocked && !privacyAuthorized) -> null
                                     presence?.isOnline == true -> onlineStatus
                                     presence?.isOnline == false -> presence.lastSeenAt?.let { raw ->
                                         parseLastSeenDate(raw)?.let { date ->
@@ -598,52 +632,60 @@ internal fun ChatScreen(
         },
         bottomBar = {
             if (!history.restricted && (!selection.isLocked || privacyAuthorized)) {
-                if (!blockControl.canCompose) {
-                    BlockedComposer(
-                        control = blockControl,
-                        connected = connected && !history.fromCache,
-                        darkTheme = darkTheme,
-                        canDelete = canDeleteBlockedChat,
-                        canUnblock = canUnblock,
-                        onDelete = ::requestDeleteBlockedChat,
-                        onUnblock = ::requestUnblock,
-                    )
-                } else Column(Modifier.background(messageAreaColor)) {
-                    locationSend?.let { state ->
-                        val canRetryLocation = connected && !history.fromCache && history.loadedPage > 0 &&
-                            !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
-                            composer.attachments.isEmpty() && !mediaBusy && !conversationActionBusy
-                        LocationSendFeedback(
-                            state = state,
-                            canRetry = canRetryLocation,
-                            onRetry = { if (!mediaBusy) onRetryLocation() },
-                            onDismiss = onDismissLocation,
-                        )
+                val showBlockedComposer = !blockControl.canCompose && !canKeepLocalDraft
+                Column(Modifier.background(messageAreaColor)) {
+                    if (!showBlockedComposer) {
+                        locationSend?.let { state ->
+                            val canRetryLocation = messagingAvailable &&
+                                !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
+                                composer.attachments.isEmpty() && !mediaBusy && !conversationActionBusy
+                            LocationSendFeedback(
+                                state = state,
+                                canRetry = canRetryLocation,
+                                onRetry = { if (!mediaBusy) onRetryLocation() },
+                                onDismiss = onDismissLocation,
+                            )
+                        }
                     }
+                    // A temporary verification error can switch bars without unregistering the system picker.
                     key(session, selection.conversationId) {
                         MediaComposerTools(session, selection.conversationId, composer,
-                            enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
-                            busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
+                            enabled = messagingAvailable && !composer.sending && composer.editingMessageId == null,
+                            busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = messagingAuthorized,
+                            ownsSelection = ownsMediaSelection,
                             onAttachment = onAttachment, onRemove = onRemoveAttachment,
                             locationSendPending = locationSend != null, onSendLocation = onSendLocation,
                             recipientName = displayName, darkTheme = darkTheme,
                         ) { mediaActions, draftControls, attachmentPreview ->
-                            MessageComposer(
-                                state = composer,
-                                canSend = connected && !history.fromCache && history.loadedPage > 0 &&
-                                    !composer.sending && locationSend?.sending != true && !mediaBusy &&
-                                    (composer.text.isNotBlank() || composer.attachments.isNotEmpty()),
-                                connected = connected,
-                                darkTheme = darkTheme,
-                                mediaActions = mediaActions,
-                                draftControls = draftControls,
-                                attachmentPreview = attachmentPreview,
-                                onValueChange = onDraftChange,
-                                onSend = onSend,
-                                onDiscardDraft = onDiscardDraft,
-                                onCancelReply = onCancelReply,
-                                onCancelEdit = onCancelEdit,
-                            )
+                            if (showBlockedComposer) {
+                                BlockedComposer(
+                                    control = blockControl,
+                                    connected = connected && !history.fromCache,
+                                    darkTheme = darkTheme,
+                                    canDelete = canDeleteBlockedChat,
+                                    canUnblock = canUnblock,
+                                    onDelete = ::requestDeleteBlockedChat,
+                                    onUnblock = ::requestUnblock,
+                                )
+                            } else {
+                                MessageComposer(
+                                    state = composer,
+                                    canSend = messagingAvailable &&
+                                        !composer.sending && locationSend?.sending != true && !mediaBusy &&
+                                        (composer.text.isNotBlank() || composer.attachments.isNotEmpty()),
+                                    connected = connected,
+                                    darkTheme = darkTheme,
+                                    mediaActions = mediaActions,
+                                    draftControls = draftControls,
+                                    blockStatusFeedback = { BlockStatusError(blockControl, connected, darkTheme) },
+                                    attachmentPreview = attachmentPreview,
+                                    onValueChange = onDraftChange,
+                                    onSend = onSend,
+                                    onDiscardDraft = onDiscardDraft,
+                                    onCancelReply = onCancelReply,
+                                    onCancelEdit = onCancelEdit,
+                                )
+                            }
                         }
                     }
                 }
@@ -661,100 +703,19 @@ internal fun ChatScreen(
             val typingFooterHeight = 32.dp
             val footerHeightPx = with(LocalDensity.current) { typingFooterHeight.roundToPx() }
             val historyHeightPx = constraints.maxHeight
-            val latestMessageId = history.messages.lastOrNull()?.id
-            val nearLatestMessage by remember(listState, latestMessageId, historyHeightPx, footerHeightPx) {
+            val latestMessageId = latestMessage?.id
+            val nearLatestMessage by remember(listState, latestMessageId, footerHeightPx) {
                 derivedStateOf {
-                    val layout = listState.layoutInfo
-                    val latest = layout.visibleItemsInfo.lastOrNull { it.key == latestMessageId }
-                    // Use the same cutoff before and after reserving footer space so the resize cannot hide the bubble.
-                    val endWithFooter = historyHeightPx - layout.beforeContentPadding - footerHeightPx
-                    latest != null && latest.offset < endWithFooter &&
-                            latest.offset + latest.size <= endWithFooter + 2 * footerHeightPx
-                }
-            }
-            val typingEligible = participantActivity.typing && connected && !history.fromCache &&
-                    !history.restricted && (!selection.isLocked || privacyAuthorized) && blockControl.canCompose &&
-                    !history.isLoading && history.loadedPage > 0 && historyHeightPx >= 2 * footerHeightPx &&
-                    (latestMessageId != null || history.error == null)
-            var showTypingFooter by remember(session, selection.conversationId, typingEligible) { mutableStateOf(false) }
-            var anchorRejected by remember(session, selection.conversationId, typingEligible, latestMessageId) {
-                mutableStateOf(false)
-            }
-            val latestHistoryHeightPx by rememberUpdatedState(historyHeightPx)
-            val latestNearMessage by rememberUpdatedState(nearLatestMessage)
-            val currentSession by rememberUpdatedState(session)
-            val currentConversationId by rememberUpdatedState(selection.conversationId)
-            val currentHistory by rememberUpdatedState(history)
-            val currentTypingEligible by rememberUpdatedState(typingEligible)
-
-            fun canAnchor(messageId: Int) = currentTypingEligible && initialScrollComplete &&
-                    previousLastId == messageId && currentHistory.messages.lastOrNull()?.id == messageId &&
-                    !currentHistory.isLoading && !currentHistory.isLoadingOlder && pendingJumpId == null &&
-                    replyScrollJob?.isActive != true && highlightedMessageId == null && !listState.isScrollInProgress
-
-            fun firstVisibleKey() = listState.layoutInfo.visibleItemsInfo
-                .firstOrNull { it.index == listState.firstVisibleItemIndex }?.key
-
-            LaunchedEffect(session, selection.conversationId, typingEligible, latestMessageId) {
-                if (!typingEligible || latestMessageId == null) {
-                    typingAnchor = null
-                    showTypingFooter = typingEligible
-                    return@LaunchedEffect
-                }
-
-                fun atBottom() = !listState.canScrollForward &&
-                        listState.layoutInfo.visibleItemsInfo.lastOrNull()?.key == latestMessageId
-
-                snapshotFlow {
-                    typingAnchor != null || latestNearMessage ||
-                        (atBottom() && (showTypingFooter || (!anchorRejected && canAnchor(latestMessageId))))
-                }.collect { show ->
-                    if (show == showTypingFooter) return@collect
-                    // Save the old viewport and anchor before the footer reduces the list height.
-                    if (show && !anchorRejected && atBottom() && canAnchor(latestMessageId)) {
-                        firstVisibleKey()?.let { key ->
-                            typingAnchor = TypingFooterAnchor(
-                                session, selection.conversationId, latestMessageId, key,
-                                listState.firstVisibleItemScrollOffset, listState.layoutInfo.viewportSize.height,
-                            )
-                        }
+                    // Reverse-layout offsets start at the lower edge. The cutoff stays fixed when the footer opens.
+                    listState.layoutInfo.visibleItemsInfo.any {
+                        it.key == latestMessageId && it.offset >= -2 * footerHeightPx
                     }
-                    showTypingFooter = show
                 }
             }
-
-            val anchor = typingAnchor
-            LaunchedEffect(anchor, footerHeightPx) {
-                if (anchor == null) return@LaunchedEffect
-                fun ownsAnchor() = typingAnchor === anchor && currentSession === anchor.session &&
-                        currentConversationId == anchor.conversationId && showTypingFooter &&
-                        canAnchor(anchor.messageId) && firstVisibleKey() == anchor.firstItemKey &&
-                        listState.firstVisibleItemScrollOffset == anchor.firstItemOffset
-
-                try {
-                    // Keep visibility independent of this wait. Drop the request if layout stalls or scrolling takes over.
-                    val measuredHeight = withTimeoutOrNull(160L) {
-                        snapshotFlow {
-                            val height = listState.layoutInfo.viewportSize.height
-                            when {
-                                !ownsAnchor() -> 0
-                                height < anchor.viewportHeight && height <= latestHistoryHeightPx - footerHeightPx -> height
-                                else -> null
-                            }
-                        }.first { it != null }
-                    }
-                    if (measuredHeight != null && measuredHeight > 0 && ownsAnchor()) {
-                        if (listState.canScrollForward) {
-                            listState.scrollBy((anchor.viewportHeight - measuredHeight).toFloat())
-                        }
-                    } else if (typingAnchor === anchor) {
-                        // Avoid rearming from the footer's own resize after a rejected adjustment.
-                        anchorRejected = true
-                    }
-                } finally {
-                    if (typingAnchor === anchor) typingAnchor = null
-                }
-            }
+            val showTypingFooter = participantActivity.typing && connected && !history.fromCache &&
+                !history.restricted && (!selection.isLocked || privacyAuthorized) && messagingAvailable &&
+                !history.isLoading && history.loadedPage > 0 && historyHeightPx >= 2 * footerHeightPx &&
+                (nearLatestMessage || (latestMessageId == null && history.error == null))
             val footerSpace = if (showTypingFooter) typingFooterHeight else 0.dp
 
             when {
@@ -795,49 +756,18 @@ internal fun ChatScreen(
                         state = listState,
                         modifier = Modifier.fillMaxSize().padding(bottom = footerSpace),
                         contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        reverseLayout = true,
+                        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.Top),
                     ) {
-                        if (history.hasMore || history.isLoadingOlder) {
-                            item(key = "load-older") {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(bottom = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (history.isLoadingOlder) {
-                                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                                    } else {
-                                        Button(onClick = onLoadOlder) {
-                                            Text(stringResource(R.string.chat_load_older))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if (history.error != null) {
-                            item(key = "history-error") {
-                                ChatStatus(
-                                    message = history.error,
-                                    action = onRetry,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
-                        }
-
                         itemsIndexed(
-                            items = history.messages,
+                            items = history.messages.asReversed(),
                             key = { _, message -> message.id },
                         ) { index, message ->
                             val date = messageDateLabel(message.sentAt)
                             val previousDate = history.messages
-                                .getOrNull(index - 1)
+                                .getOrNull(history.messages.lastIndex - index - 1)
                                 ?.sentAt
                                 ?.let(::messageDateLabel)
-                            if (date != previousDate) {
-                                DateSeparator(date, darkTheme)
-                            }
                             val requestLocationSnapshot = if (locationSnapshots != null && locationSnapshotsForeground &&
                                 connected && !history.fromCache && message.location != null && !message.isDeletedForEveryone
                             ) {
@@ -856,6 +786,7 @@ internal fun ChatScreen(
                                 imagePreviewWidth = imagePreviewWidth,
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
+                                imageCache = imageCache,
                                 locationSnapshots = locationSnapshots,
                                 requestLocationSnapshot = requestLocationSnapshot,
                                 locationAuthorized = { locationMessageAuthorized(message) },
@@ -863,11 +794,44 @@ internal fun ChatScreen(
                                     ({ jumpToMessage(replyId) })
                                 },
                             )
+                            // Emit after the bubble so reverse layout places the date above it.
+                            if (date != previousDate) {
+                                DateSeparator(date, darkTheme)
+                            }
                             // Keep the block event with the latest item without adding a history index or message.
-                            if (index == history.messages.lastIndex && blockedByMe && (!selection.isLocked || privacyAuthorized)) {
+                            if (index == 0 && blockedByMe && (!selection.isLocked || privacyAuthorized)) {
                                 BlockedChatEvent(
                                     blockControl.blockedAt, date, darkTheme, canUnblock, ::requestUnblock,
                                 )
+                            }
+                        }
+
+                        if (history.error != null) {
+                            item(key = "history-error") {
+                                ChatStatus(
+                                    message = history.error,
+                                    action = onRetry,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
+                        if (history.hasMore || paginationLoading) {
+                            item(key = "load-older") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (paginationLoading) {
+                                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                                    } else {
+                                        Button(onClick = onLoadOlder, enabled = !historyLoading) {
+                                            Text(stringResource(R.string.chat_load_older))
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -892,14 +856,14 @@ internal fun ChatScreen(
             currentUserId = session.userId,
             connected = connected,
             onDismiss = onDismissActions,
-            composerAllowed = blockControl.canCompose,
-            onReply = { if (blockControl.canCompose) onReply(message) },
+            composerAllowed = messagingAvailable,
+            onReply = { if (messagingAuthorized()) onReply(message) },
             onCopy = {
                 clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Message", message.text))
                 android.widget.Toast.makeText(context, "Message copied", android.widget.Toast.LENGTH_SHORT).show()
                 onDismissActions()
             },
-            onEdit = { if (blockControl.canCompose) onEdit(message) },
+            onEdit = { if (messagingAuthorized()) onEdit(message) },
             onInfo = { onMessageInfo(message) },
             onDeleteForMe = { onRequestDelete(message, false) },
             onDeleteForEveryone = { onRequestDelete(message, true) },
@@ -1045,6 +1009,7 @@ private fun MessageBubble(
     session: SessionRecord,
     connected: Boolean,
     mediaAuthorized: () -> Boolean,
+    imageCache: ImagePreviewAccess?,
     locationSnapshots: LocationMapSnapshots?,
     requestLocationSnapshot: Boolean,
     locationAuthorized: () -> Boolean,
@@ -1135,7 +1100,7 @@ private fun MessageBubble(
                 MediaMessageContent(
                     message, session, connected, mediaAuthorized,
                     inlineCardColor = insetColor, darkTheme = darkTheme, onMessageLongClick = onLongClick,
-                    imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth,
+                    imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth, imageCache = imageCache,
                     locationSnapshots = locationSnapshots, requestLocationSnapshot = requestLocationSnapshot,
                     locationAuthorized = locationAuthorized,
                 )
@@ -1259,6 +1224,7 @@ private fun MessageComposer(
     darkTheme: Boolean,
     mediaActions: ComposerMediaActions,
     draftControls: @Composable () -> Unit,
+    blockStatusFeedback: @Composable () -> Unit,
     attachmentPreview: DraftAttachmentPreview,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
@@ -1431,7 +1397,10 @@ private fun MessageComposer(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
         ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) { draftControls() }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                draftControls()
+                blockStatusFeedback()
+            }
             if (state.editingMessageId != null) {
                 ComposerContextRow("Editing message", state.text.take(80), onCancelEdit)
             } else state.replyPreview?.let { preview ->

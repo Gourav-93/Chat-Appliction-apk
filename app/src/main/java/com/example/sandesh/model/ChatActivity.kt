@@ -1,3 +1,4 @@
+// Defines the chat activity events, wire payloads, and current session snapshot.
 package com.example.sandesh.model
 
 // Wire DTOs intentionally contain only the fields required by this phase.
@@ -71,7 +72,11 @@ internal data class ChatActivitySnapshot(
     val receipts: Map<Int, MessageReceipt> = emptyMap(),
     val typing: Map<Int, TypingNotice> = emptyMap(),
     val receiptError: String? = null,
-)
+    val presenceInvalidationRevision: Long = 0L,
+    val participantPresenceRevisions: Map<String, Long> = emptyMap(),
+) {
+    fun presenceRevisionFor(userId: String): Long? = participantPresenceRevisions[userId.lowercase()]
+}
 
 internal sealed interface ChatActivityEvent {
     data class Incoming(val messages: List<SignalRMessagePayload>) : ChatActivityEvent
@@ -81,5 +86,6 @@ internal sealed interface ChatActivityEvent {
     data class PrivateDelivery(val token: String) : ChatActivityEvent
     data class Receipt(val receipt: MessageReceipt) : ChatActivityEvent
     data class Typing(val notice: TypingNotice) : ChatActivityEvent
+    data class ParticipantPresenceChanged(val userId: String) : ChatActivityEvent
     data object PresenceChanged : ChatActivityEvent
 }

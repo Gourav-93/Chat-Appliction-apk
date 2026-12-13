@@ -2,6 +2,8 @@
 package com.example.sandesh.ui.chats
 
 import android.content.Context
+import android.net.Uri
+import android.os.SystemClock
 import android.text.format.Formatter
 import android.view.Window
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -48,6 +50,9 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import com.example.sandesh.R
 import com.example.sandesh.ui.theme.ChatsCharcoal
 import com.example.sandesh.ui.theme.ChatsDarkAccent
@@ -66,7 +71,12 @@ import com.example.sandesh.model.SharedLocation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 internal class ComposerMediaActions(
     val canPickOrCapture: Boolean,
@@ -82,7 +92,28 @@ internal typealias DraftAttachmentPreview = @Composable (
     sendButton: @Composable (() -> Unit) -> Unit,
 ) -> Unit
 
-private data class DraftAttachmentSelection(val selectedKey: String, val batchKeys: Set<String>)
+private data class DraftAttachmentSelection(
+    val selectedKey: String,
+    val batchKeys: Set<String>,
+    val ownsSelection: () -> Boolean,
+)
+
+private const val MediaSelectionExpiryMillis = 5 * 60_000L
+
+private sealed interface MediaPickerSource {
+    class Documents(val mimeTypes: Array<String>) : MediaPickerSource
+    class Camera(val file: File, val uri: Uri) : MediaPickerSource
+}
+
+private class MediaPickerLaunch(val source: MediaPickerSource, val ownsSelection: () -> Boolean) {
+    val expiresAt = SystemClock.elapsedRealtime() + MediaSelectionExpiryMillis
+    var result by mutableStateOf<List<Uri>?>(null)
+    var cameraAccepted = false
+
+    fun releaseCamera() {
+        if (!cameraAccepted) (source as? MediaPickerSource.Camera)?.file?.delete()
+    }
+}
 
 @Composable
 internal fun MediaComposerTools(
@@ -93,7 +124,8 @@ internal fun MediaComposerTools(
     busy: Boolean,
     onBusy: (Boolean) -> Unit,
     authorized: () -> Boolean,
-    onAttachment: (AttachmentDraft) -> Unit,
+    ownsSelection: () -> Boolean,
+    onAttachment: (AttachmentDraft) -> Boolean,
     onRemove: (String) -> Unit,
     locationSendPending: Boolean,
     onSendLocation: (SharedLocation) -> Boolean,
@@ -102,20 +134,32 @@ internal fun MediaComposerTools(
     content: @Composable (ComposerMediaActions, @Composable () -> Unit, DraftAttachmentPreview) -> Unit,
 ) {
     val context = LocalContext.current
+    val lifecycle = LocalView.current.findViewTreeLifecycleOwner()?.lifecycle
+    var resumed by remember(lifecycle) { mutableStateOf(lifecycle?.currentState == Lifecycle.State.RESUMED) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { owner, _ ->
+            resumed = owner.lifecycle.currentState == Lifecycle.State.RESUMED
+        }
+        lifecycle?.addObserver(observer)
+        onDispose { lifecycle?.removeObserver(observer) }
+    }
     val scope = rememberCoroutineScope()
     val latest by rememberUpdatedState(composer)
     val permitted by rememberUpdatedState(authorized)
     val allowed by rememberUpdatedState(enabled)
     val latestBusy by rememberUpdatedState(busy)
+    val currentOwner by rememberUpdatedState(ownsSelection)
+    val acceptAttachment by rememberUpdatedState(onAttachment)
+    val updateBusy by rememberUpdatedState(onBusy)
     var error by remember(session, conversationId) { mutableStateOf<String?>(null) }
     var job by remember(session, conversationId) { mutableStateOf<Job?>(null) }
-    var locationPickerRequested by remember(session, conversationId) { mutableStateOf(false) }
+    var pickerLaunch by remember(session, conversationId) { mutableStateOf<MediaPickerLaunch?>(null) }
+    var locationOwner by remember(session, conversationId) { mutableStateOf<(() -> Boolean)?>(null) }
     val draftPreviews = remember(session, conversationId) { mutableStateMapOf<String, Bitmap>() }
     var preview by remember(session, conversationId) { mutableStateOf<DraftAttachmentSelection?>(null) }
     val cameraDirectory = java.io.File(context.cacheDir, "phase7-camera")
     val mediaAuthority = context.packageName + ".mediafiles"
     val observedCameraDrafts = remember(session, conversationId) { mutableSetOf<String>() }
-    var cameraFile by remember(session, conversationId) { mutableStateOf<java.io.File?>(null) }
     LaunchedEffect(session, conversationId, composer.attachments.map { it.key }) {
         val keys = composer.attachments.map { it.key }.toSet()
         draftPreviews.keys.toList().filterNot { it in keys }.forEach { draftPreviews.remove(it) }
@@ -136,88 +180,148 @@ internal fun MediaComposerTools(
         }
     }
 
-    fun selectFiles(uris: List<android.net.Uri>, capture: java.io.File? = null) {
-        if (uris.isEmpty() || !allowed || !permitted() || latest.sending || latest.uncertain || job?.isActive == true) {
-            if (capture != null) {
-                cameraFile = null
-                capture.delete()
-            }
-            return
+    fun ownsLaunch(launch: MediaPickerLaunch) =
+        pickerLaunch === launch && launch.ownsSelection() && currentOwner()
+
+    fun finishPicker(launch: MediaPickerLaunch) {
+        if (pickerLaunch !== launch) return
+        pickerLaunch = null
+        launch.releaseCamera()
+        updateBusy(false)
+    }
+
+    fun beginPicker(source: MediaPickerSource) {
+        error = null
+        // Capture the launch's ownership fence before Android can pause this activity.
+        pickerLaunch = MediaPickerLaunch(source, currentOwner)
+        updateBusy(true)
+    }
+
+    fun recordResult(launch: MediaPickerLaunch, uris: List<Uri>) {
+        if (!ownsLaunch(launch) || launch.result != null || SystemClock.elapsedRealtime() >= launch.expiresAt) return
+        // Result delivery can precede onResume and the new contact verification.
+        launch.result = uris
+    }
+
+    // The result callback can run before Compose sees the activity's resume.
+    fun isResumed() = resumed && lifecycle?.currentState == Lifecycle.State.RESUMED
+
+    suspend fun awaitDraftAccess(launch: MediaPickerLaunch): Boolean = snapshotFlow {
+        when {
+            !ownsLaunch(launch) || SystemClock.elapsedRealtime() >= launch.expiresAt -> false
+            isResumed() && allowed && permitted() && !latest.sending && !latest.uncertain -> true
+            else -> null
         }
-        onBusy(true); error = null
-        job = scope.launch {
-            var captureHandedOff = false
-            val batchKeys = linkedSetOf<String>()
+    }.filterNotNull().first()
+
+    suspend fun selectFiles(launch: MediaPickerLaunch, uris: List<Uri>) {
+        val batchKeys = linkedSetOf<String>()
+        try {
+            if (!awaitDraftAccess(launch)) return
+            val limits = AttachmentClient.capabilities(session)
+            if (!limits.enabled) throw AttachmentFailure("Attachments are disabled on the backend.")
+            var count = latest.attachments.size
+            var total = latest.attachments.sumOf { it.fileSize }
+            val keys = latest.attachments.mapTo(mutableSetOf()) { it.key }
+            for (uri in uris.distinctBy { it.normalizeScheme().toString() }) {
+                if (!awaitDraftAccess(launch)) break
+                val item = AttachmentClient.inspect(context.applicationContext, uri, limits, count, total)
+                if (item.key in keys) {
+                    error = "${item.fileName} is already selected."
+                    continue
+                }
+                val thumbnail = if (item.isImage) withContext(Dispatchers.IO) {
+                    readDraftThumbnail(context.applicationContext, uri)
+                } else null
+
+                if (!awaitDraftAccess(launch)) break
+                if (!acceptAttachment(item)) {
+                    if (ownsLaunch(launch)) error = "Unable to add this file. Select it again."
+                    break
+                }
+                keys.add(item.key)
+                batchKeys.add(item.key)
+                if (thumbnail != null) draftPreviews[item.key] = thumbnail
+                if (launch.source is MediaPickerSource.Camera) {
+                    launch.cameraAccepted = true
+                } else {
+                    runCatching {
+                        context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }
+                count++
+                total += item.fileSize
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            if (ownsLaunch(launch)) error = (e as? AttachmentFailure)?.message ?: "Unable to select this file."
+        } finally {
+            // Only drafts acknowledged by the ViewModel can own the preview or camera file.
+            val firstKey = batchKeys.firstOrNull()
+            if (currentCoroutineContext().isActive && firstKey != null && ownsLaunch(launch)) {
+                preview = DraftAttachmentSelection(firstKey, batchKeys.toSet(), launch.ownsSelection)
+            }
+        }
+    }
+
+    val launch = pickerLaunch
+    if (launch != null) key(launch) {
+        // Each request has its own registry key, so a result from a retired launch cannot fill a new batch.
+        val openPicker: () -> Unit = when (val source = launch.source) {
+            is MediaPickerSource.Documents -> {
+                val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+                    recordResult(launch, uris)
+                }
+                val open = { picker.launch(source.mimeTypes) }
+                open
+            }
+            is MediaPickerSource.Camera -> {
+                val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+                    val captured = success && source.file.isFile && source.file.length() > 0L
+                    if (success && !captured && ownsLaunch(launch)) error = "Camera returned no image. Try again."
+                    recordResult(launch, if (captured) listOf(source.uri) else emptyList())
+                }
+                val open = { camera.launch(source.uri) }
+                open
+            }
+        }
+        val owned = ownsLaunch(launch)
+        LaunchedEffect(launch, owned) { if (!owned) finishPicker(launch) }
+        LaunchedEffect(launch) {
             try {
-                val limits = AttachmentClient.capabilities(session)
-                if (!limits.enabled) throw AttachmentFailure("Attachments are disabled on the backend.")
-                var count = latest.attachments.size
-                var total = latest.attachments.sumOf { it.fileSize }
-                val keys = latest.attachments.mapTo(mutableSetOf()) { it.key }
-                for (uri in uris.distinctBy { it.normalizeScheme().toString() }) {
-                    if (!permitted() || !allowed) break
-                    val item = AttachmentClient.inspect(context.applicationContext, uri, limits, count, total)
-                    if (!permitted() || !allowed) break
-                    if (!keys.add(item.key)) {
-                        error = "${item.fileName} is already selected."
-                        continue
+                val completed = withTimeoutOrNull((launch.expiresAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L)) {
+                    if (awaitDraftAccess(launch)) {
+                        openPicker()
+                        val uris = snapshotFlow { launch.result }.filterNotNull().first()
+                        if (uris.isNotEmpty()) selectFiles(launch, uris)
                     }
-                    if (item.isImage) {
-                        val thumbnail = withContext(Dispatchers.IO) { readDraftThumbnail(context.applicationContext, uri) }
-                        if (!permitted() || !allowed) break
-                        if (thumbnail != null) draftPreviews[item.key] = thumbnail
-                    }
-                    onAttachment(item)
-                    batchKeys.add(item.key)
-                    if (capture != null) captureHandedOff = true
-                    count++
-                    total += item.fileSize
+                    true
                 }
-            } catch (c: CancellationException) { throw c }
-            catch (e: Exception) { error = (e as? AttachmentFailure)?.message ?: "Unable to select this file." }
-            finally {
-                if (capture != null) {
-                    if (!captureHandedOff) capture.delete()
-                    if (cameraFile === capture) cameraFile = null
+                if ((completed == null || SystemClock.elapsedRealtime() >= launch.expiresAt) && ownsLaunch(launch)) {
+                    error = "Attachment selection expired. Select the files again."
                 }
-                // Open one preview after validation has finished, including an accepted prefix of a batch.
-                val firstKey = batchKeys.firstOrNull()
-                if (isActive && firstKey != null && allowed && permitted()) {
-                    preview = DraftAttachmentSelection(firstKey, batchKeys.toSet())
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                if (ownsLaunch(launch)) {
+                    error = if (launch.source is MediaPickerSource.Camera) "Camera unavailable." else "Unable to open the file picker."
                 }
-                onBusy(false)
+            } finally {
+                finishPicker(launch)
             }
         }
     }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        uris.forEach { uri ->
-            runCatching { context.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        }
-        selectFiles(uris)
-    }
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-        val file = cameraFile
-        if (success && file != null && file.exists() && file.length() > 0 && allowed && permitted()) {
-            val uri = androidx.core.content.FileProvider.getUriForFile(context, mediaAuthority, file)
-            // The launcher owns the file until validation hands it off to a deferred draft.
-            selectFiles(listOf(uri), file)
-        } else {
-            cameraFile = null
-            file?.delete()
-        }
-    }
+
     DisposableEffect(session, conversationId) {
-        // Only an in-progress capture is owned by this launcher on disposal.
-        onDispose { cameraFile?.delete() }
-    }
-    LaunchedEffect(enabled) {
-        if (!enabled) {
-            locationPickerRequested = false
-            preview = null
-            job?.cancel()
-            if (!permitted()) draftPreviews.clear()
+        onDispose {
+            pickerLaunch?.let(::finishPicker)
         }
     }
+    LaunchedEffect(enabled) { if (!enabled) job?.cancel() }
+    val ownerValid = currentOwner()
+    LaunchedEffect(ownerValid) { if (!ownerValid) draftPreviews.clear() }
+
     fun canRemoveDrafts() = allowed && !latestBusy && !latest.uncertain && permitted()
     fun removeAllDrafts() {
         if (!canRemoveDrafts()) return
@@ -252,7 +356,7 @@ internal fun MediaComposerTools(
                 RetainedAttachmentNotice(drafts, true, composer.sending, canRemoveDrafts()) {
                     val retained = latest.attachments.filter { it.isImage }
                     if (canRemoveDrafts() && retained.isNotEmpty()) {
-                        preview = DraftAttachmentSelection(retained.first().key, retained.map { it.key }.toSet())
+                        preview = DraftAttachmentSelection(retained.first().key, retained.map { it.key }.toSet(), currentOwner)
                     }
                 }
             }
@@ -260,26 +364,32 @@ internal fun MediaComposerTools(
                 RetainedAttachmentNotice(drafts, false, composer.sending, canRemoveDrafts()) {
                     val retained = latest.attachments.filterNot { it.isImage }
                     if (canRemoveDrafts() && retained.isNotEmpty()) {
-                        preview = DraftAttachmentSelection(retained.first().key, retained.map { it.key }.toSet())
+                        preview = DraftAttachmentSelection(retained.first().key, retained.map { it.key }.toSet(), currentOwner)
                     }
                 }
             }
         }
         if (busy) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text("Uploading or cancelling…", style = MaterialTheme.typography.bodySmall)
-            TextButton(onClick = { job?.cancel(); error = "Transfer cancelled. Unclaimed uploads expire on the server." }) { Text("Cancel transfer") }
+            if (pickerLaunch != null) {
+                Text("Preparing attachments…", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { pickerLaunch?.let(::finishPicker) }) { Text("Cancel selection") }
+            } else {
+                Text("Uploading or cancelling…", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { job?.cancel(); error = "Transfer cancelled. Unclaimed uploads expire on the server." }) { Text("Cancel transfer") }
+            }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
     }
 
     // Location retains its existing attachment eligibility and has its own pending send.
-    fun canPickOrCapture() = allowed && !latestBusy && cameraFile == null && !latest.uncertain
-    fun canShareLocation() = allowed && !latestBusy && latest.attachments.isEmpty() && !latest.uncertain && !locationSendPending
+    fun canPickOrCapture() = isResumed() && allowed && !latestBusy && pickerLaunch == null && !latest.uncertain
+    fun canShareLocation() = isResumed() && allowed && !latestBusy && pickerLaunch == null && latest.attachments.isEmpty() &&
+        !latest.uncertain && !locationSendPending
 
     // Keep launchers here and recheck the current eligibility when a panel action is invoked.
     fun launchPicker(mimeTypes: Array<String>) {
-        if (canPickOrCapture() && permitted()) picker.launch(mimeTypes)
+        if (canPickOrCapture() && permitted()) beginPicker(MediaPickerSource.Documents(mimeTypes))
     }
     content(
         ComposerMediaActions(
@@ -298,25 +408,31 @@ internal fun MediaComposerTools(
             onLocation = openLocation@{
                 if (!canShareLocation() || !permitted()) return@openLocation
                 error = null
-                locationPickerRequested = true
+                locationOwner = currentOwner
             },
             onCamera = capture@{
                 if (!canPickOrCapture() || !permitted()) return@capture
-                runCatching {
+                val file = runCatching {
                     cameraDirectory.mkdirs()
-                    val file = java.io.File.createTempFile("capture-", ".jpg", cameraDirectory)
-                    cameraFile = file
-                    camera.launch(androidx.core.content.FileProvider.getUriForFile(context, mediaAuthority, file))
-                }.onFailure { cameraFile?.delete(); cameraFile = null; error = "Camera unavailable." }
+                    File.createTempFile("capture-", ".jpg", cameraDirectory)
+                }.getOrElse {
+                    error = "Camera unavailable."
+                    return@capture
+                }
+                runCatching {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(context, mediaAuthority, file)
+                    beginPicker(MediaPickerSource.Camera(file, uri))
+                }.onFailure { file.delete(); error = "Camera unavailable." }
             },
         ),
         draftControls,
     ) { caption, sendButton ->
         val selection = preview
         val selected = composer.attachments.firstOrNull { it.key == selection?.selectedKey }
-        val access = enabled && !composer.uncertain && permitted()
-        LaunchedEffect(access, selection, selected?.key) {
-            if ((!access || selected == null) && preview == selection) preview = null
+        val owned = ownerValid && selection?.ownsSelection?.invoke() == true
+        val access = owned && enabled && !composer.uncertain && permitted()
+        LaunchedEffect(owned, selection, selected?.key, composer.uncertain) {
+            if ((!owned || selected == null || composer.uncertain) && preview == selection) preview = null
         }
         if (selection != null && selected != null && access) {
             val items = if (selected.isImage) images else documents
@@ -378,19 +494,27 @@ internal fun MediaComposerTools(
             }
         }
     }
-    val locationPickerVisible = locationPickerRequested && canShareLocation() && permitted()
-    LaunchedEffect(locationPickerRequested, locationPickerVisible) {
-        if (locationPickerRequested && !locationPickerVisible) locationPickerRequested = false
+    val location = locationOwner
+    // Keep the location screen mounted while Android's permission or GPS activity is on top.
+    val locationOwned = ownerValid && location?.invoke() == true
+    LaunchedEffect(location, locationOwned) {
+        if (!locationOwned && locationOwner === location) locationOwner = null
     }
-    if (locationPickerVisible) {
-        val dismiss = { locationPickerRequested = false }
+    if (location != null && locationOwned) {
+        val dismiss = { locationOwner = null }
         DraftAttachmentPreviewWindow(
             title = stringResource(R.string.chat_location_title),
             lightBars = !darkTheme,
             onCancel = dismiss,
         ) {
-            LocationSelectionScreen(darkTheme = darkTheme, onBack = dismiss) { point ->
-                if (locationPickerRequested && canShareLocation() && permitted() && onSendLocation(point)) dismiss()
+            LocationSelectionScreen(
+                darkTheme = darkTheme,
+                sendEnabled = canShareLocation() && permitted(),
+                onBack = dismiss,
+            ) { point ->
+                if (locationOwner === location && location() && currentOwner() &&
+                    canShareLocation() && permitted() && onSendLocation(point)
+                ) dismiss()
             }
         }
     }

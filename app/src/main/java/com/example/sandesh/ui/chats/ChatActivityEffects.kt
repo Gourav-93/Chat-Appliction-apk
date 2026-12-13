@@ -1,3 +1,4 @@
+// Observes presence, typing, and read activity for the current conversation.
 package com.example.sandesh.ui.chats
 
 import androidx.compose.runtime.Composable
@@ -33,17 +34,28 @@ internal fun observeParticipantActivity(
     sendOtp: SendOtpViewModel, session: SessionRecord, chat: ChatViewModel,
     selection: ChatSelection, snapshot: ChatActivitySnapshot,
     connected: Boolean, foreground: Boolean, typingAllowed: Boolean = true, privacyAuthorized: Boolean = false,
+    sensitiveRevision: Long, presenceAuthorized: () -> Boolean,
 ): ParticipantActivity {
     val enabled = connected && foreground && (!selection.isLocked || privacyAuthorized) && !chat.history.restricted
     val effectScope = rememberCoroutineScope()
     val typingEnabled = enabled && typingAllowed
-    var presence by remember(session, selection, snapshot.presenceRevision, enabled) {
+    val participantRevision = snapshot.presenceRevisionFor(selection.participantId)
+    val invalidationRevision = snapshot.presenceInvalidationRevision
+    fun ownsPresence(): Boolean {
+        val current = sendOtp.chatActivity.value
+        return presenceAuthorized() && current.presenceInvalidationRevision == invalidationRevision &&
+            current.presenceRevisionFor(selection.participantId) == participantRevision
+    }
+    // Unrelated presence events leave this participant's verified status and lookup intact.
+    var presence by remember(session, selection, participantRevision, invalidationRevision, sensitiveRevision, enabled) {
         mutableStateOf<UserPresencePayload?>(null)
     }
-    LaunchedEffect(session, selection, snapshot.presenceRevision, enabled) {
+    LaunchedEffect(session, selection, participantRevision, invalidationRevision, sensitiveRevision, enabled) {
         if (enabled) {
-            while (true) {
-                presence = sendOtp.getParticipantPresence(session, selection.participantId)
+            while (ownsPresence()) {
+                val result = sendOtp.getParticipantPresence(session, selection.participantId)
+                if (!ownsPresence()) break
+                presence = result
                 delay(30_000L)
             }
         }
@@ -118,7 +130,7 @@ internal fun observeParticipantActivity(
     }
     val activityError = readError ?: snapshot.receiptError
     return ParticipantActivity(
-        presence = presence,
+        presence = presence.takeIf { enabled && ownsPresence() },
         typing = typing,
         error = activityError,
         retry = {
