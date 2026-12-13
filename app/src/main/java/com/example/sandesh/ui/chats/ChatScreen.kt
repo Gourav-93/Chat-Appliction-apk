@@ -14,6 +14,9 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import com.example.sandesh.data.attachments.ImagePreviewAccess
+import com.example.sandesh.data.attachments.ImagePreviewKey
+import com.example.sandesh.data.attachments.ImagePreviewSize
 import com.example.sandesh.model.contactDisplayName
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -75,6 +78,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -166,6 +170,8 @@ internal fun ChatScreen(
     participantActivity: ParticipantActivity,
     receipts: Map<Int, MessageReceipt>,
     connected: Boolean,
+    messagingAuthorized: () -> Boolean,
+    ownsMediaSelection: () -> Boolean,
     onDraftChange: (String) -> Unit,
     onSend: () -> Unit,
     onDiscardDraft: () -> Unit,
@@ -183,9 +189,10 @@ internal fun ChatScreen(
     onRetry: () -> Unit,
     onLoadOlder: () -> Unit,
     mediaAuthorized: () -> Boolean,
+    imageCache: ImagePreviewAccess?,
     locationSnapshotsForeground: Boolean,
     locationMessageAuthorized: (ChatMessage) -> Boolean,
-    onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Unit,
+    onAttachment: (com.example.sandesh.data.attachments.AttachmentDraft) -> Boolean,
     onRemoveAttachment: (String) -> Unit,
     onSendLocation: (com.example.sandesh.model.SharedLocation) -> Boolean,
     onRetryLocation: () -> Unit,
@@ -243,15 +250,21 @@ internal fun ChatScreen(
                 try {
                     when (val result = setBlocked(desired)) {
                         is BlockResult.Success -> blockControl.blocked = result.value
-                        is BlockResult.Failure -> { blockControl.blocked = null; blockControl.error = result.message }
-                        BlockResult.Unauthorized -> blockControl.blocked = null
+                        is BlockResult.Failure -> {
+                            blockControl.blocked = null
+                            if (result.accessDenied) blockControl.accessDenied = true
+                            blockControl.error = result.message
+                        }
+                        BlockResult.Unauthorized -> {
+                            blockControl.blocked = null
+                            blockControl.accessDenied = true
+                        }
                     }
                 } finally { blockControl.busy = false; blockControl.refresh++ }
             }
         })
     }
     LaunchedEffect(canChangeBlock) { if (!canChangeBlock) blockControl.pending = null }
-    LaunchedEffect(blockControl.canCompose) { if (!blockControl.canCompose) mediaBusy = false }
     val context = LocalContext.current
     val clipboard = remember(context) {
         context.getSystemService(android.content.ClipboardManager::class.java)
@@ -324,10 +337,55 @@ internal fun ChatScreen(
             ) onLoadOlder()
         }
     }
+    val messagesForImagePreload by rememberUpdatedState(history.messages)
+    LaunchedEffect(listState, imageCache) {
+        val cache = imageCache ?: return@LaunchedEffect
+        val diskMisses = LinkedHashSet<ImagePreviewKey>()
+        var previousFirst = 0
+        snapshotFlow {
+            val visible = listState.layoutInfo.visibleItemsInfo.filter { it.key is Int }
+            val range = if (visible.isEmpty()) IntRange.EMPTY
+                else visible.minOf { it.index }..visible.maxOf { it.index }
+            range to messagesForImagePreload
+        }.conflate().collect { (visible, messages) ->
+            // Finish nearby disk reads while keeping only the newest viewport update queued.
+            val indices = when {
+                visible.isEmpty() -> 0..5
+                visible.first < previousFirst -> (visible.first - 1) downTo (visible.first - 6).coerceAtLeast(0)
+                else -> (visible.last + 1)..(visible.last + 6)
+            }
+            if (!visible.isEmpty()) previousFirst = visible.first
+
+            val candidates = indices.asSequence()
+                .mapNotNull { messages.getOrNull(messages.lastIndex - it) }
+                .filterNot { it.isDeletedForEveryone }
+                .flatMap { message ->
+                    message.attachments.asSequence()
+                        .filter { it.isImage && it.isAvailable != false }
+                        .map { ImagePreviewKey(message.conversationId, message.id, it) to it }
+                }
+                .filter { (key, _) -> key !in diskMisses && cache.peek(key, ImagePreviewSize.Inline) == null }
+                .take(2)
+
+            for ((key, item) in candidates) {
+                if (!visible.isEmpty() &&
+                    listState.firstVisibleItemIndex !in (visible.first - 6)..(visible.last + 6)
+                ) break
+                if (!cache.preloadInline(key, item)) {
+                    if (diskMisses.size == 32) diskMisses.remove(diskMisses.first())
+                    diskMisses.add(key)
+                }
+            }
+        }
+    }
     val canRunConversationActions = connected && !history.fromCache && !history.isLoading && !history.isLoadingOlder &&
         !conversationActionBusy && !composer.sending && !mediaBusy && !actions.busy && !blockControl.busy
     // Block status represents isBlockedByMe; an unknown status must never enable messaging.
     val blockedByMe = blockControl.blocked == true
+    val messagingAvailable = messagingAuthorized()
+    // An eligible Normal chat can keep its local editor mounted while messaging is unavailable.
+    val canKeepLocalDraft = selection.isNormal && !contactActionsArchived && contactInfoAuthorized() &&
+        !blockedByMe && !blockControl.busy
     val canUnblock = blockedByMe && canChangeBlock && !conversationActionBusy
     val canDeleteBlockedChat = blockedByMe && canShowContactInfo && canRunConversationActions
     fun requestUnblock() {
@@ -360,6 +418,7 @@ internal fun ChatScreen(
             connected = connected,
             ownsContact = contactInfoAuthorized,
             authorized = mediaAuthorized,
+            imageCache = imageCache,
             onSave = onSaveContactAlias,
             onDismiss = ::closeContactInfo,
             onJump = { id ->
@@ -449,9 +508,7 @@ internal fun ChatScreen(
                                 val presence = participantActivity.presence
                                 val onlineStatus = "Online"
                                 val subtitle = when {
-                                    history.restricted || (selection.isLocked && !privacyAuthorized) -> null
-                                    history.fromCache -> "Offline - saved history"
-                                    !connected -> "Live connection unavailable"
+                                    history.restricted || !connected || (selection.isLocked && !privacyAuthorized) -> null
                                     presence?.isOnline == true -> onlineStatus
                                     presence?.isOnline == false -> presence.lastSeenAt?.let { raw ->
                                         parseLastSeenDate(raw)?.let { date ->
@@ -575,52 +632,60 @@ internal fun ChatScreen(
         },
         bottomBar = {
             if (!history.restricted && (!selection.isLocked || privacyAuthorized)) {
-                if (!blockControl.canCompose) {
-                    BlockedComposer(
-                        control = blockControl,
-                        connected = connected && !history.fromCache,
-                        darkTheme = darkTheme,
-                        canDelete = canDeleteBlockedChat,
-                        canUnblock = canUnblock,
-                        onDelete = ::requestDeleteBlockedChat,
-                        onUnblock = ::requestUnblock,
-                    )
-                } else Column(Modifier.background(messageAreaColor)) {
-                    locationSend?.let { state ->
-                        val canRetryLocation = connected && !history.fromCache && history.loadedPage > 0 &&
-                            !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
-                            composer.attachments.isEmpty() && !mediaBusy && !conversationActionBusy
-                        LocationSendFeedback(
-                            state = state,
-                            canRetry = canRetryLocation,
-                            onRetry = { if (!mediaBusy) onRetryLocation() },
-                            onDismiss = onDismissLocation,
-                        )
+                val showBlockedComposer = !blockControl.canCompose && !canKeepLocalDraft
+                Column(Modifier.background(messageAreaColor)) {
+                    if (!showBlockedComposer) {
+                        locationSend?.let { state ->
+                            val canRetryLocation = messagingAvailable &&
+                                !composer.sending && !composer.uncertain && composer.editingMessageId == null &&
+                                composer.attachments.isEmpty() && !mediaBusy && !conversationActionBusy
+                            LocationSendFeedback(
+                                state = state,
+                                canRetry = canRetryLocation,
+                                onRetry = { if (!mediaBusy) onRetryLocation() },
+                                onDismiss = onDismissLocation,
+                            )
+                        }
                     }
+                    // A temporary verification error can switch bars without unregistering the system picker.
                     key(session, selection.conversationId) {
                         MediaComposerTools(session, selection.conversationId, composer,
-                            enabled = connected && !history.fromCache && history.loadedPage > 0 && !composer.sending && composer.editingMessageId == null,
-                            busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = { blockControl.canCompose && mediaAuthorized() },
+                            enabled = messagingAvailable && !composer.sending && composer.editingMessageId == null,
+                            busy = mediaBusy, onBusy = { mediaBusy = it }, authorized = messagingAuthorized,
+                            ownsSelection = ownsMediaSelection,
                             onAttachment = onAttachment, onRemove = onRemoveAttachment,
                             locationSendPending = locationSend != null, onSendLocation = onSendLocation,
                             recipientName = displayName, darkTheme = darkTheme,
                         ) { mediaActions, draftControls, attachmentPreview ->
-                            MessageComposer(
-                                state = composer,
-                                canSend = connected && !history.fromCache && history.loadedPage > 0 &&
-                                    !composer.sending && locationSend?.sending != true && !mediaBusy &&
-                                    (composer.text.isNotBlank() || composer.attachments.isNotEmpty()),
-                                connected = connected,
-                                darkTheme = darkTheme,
-                                mediaActions = mediaActions,
-                                draftControls = draftControls,
-                                attachmentPreview = attachmentPreview,
-                                onValueChange = onDraftChange,
-                                onSend = onSend,
-                                onDiscardDraft = onDiscardDraft,
-                                onCancelReply = onCancelReply,
-                                onCancelEdit = onCancelEdit,
-                            )
+                            if (showBlockedComposer) {
+                                BlockedComposer(
+                                    control = blockControl,
+                                    connected = connected && !history.fromCache,
+                                    darkTheme = darkTheme,
+                                    canDelete = canDeleteBlockedChat,
+                                    canUnblock = canUnblock,
+                                    onDelete = ::requestDeleteBlockedChat,
+                                    onUnblock = ::requestUnblock,
+                                )
+                            } else {
+                                MessageComposer(
+                                    state = composer,
+                                    canSend = messagingAvailable &&
+                                        !composer.sending && locationSend?.sending != true && !mediaBusy &&
+                                        (composer.text.isNotBlank() || composer.attachments.isNotEmpty()),
+                                    connected = connected,
+                                    darkTheme = darkTheme,
+                                    mediaActions = mediaActions,
+                                    draftControls = draftControls,
+                                    blockStatusFeedback = { BlockStatusError(blockControl, connected, darkTheme) },
+                                    attachmentPreview = attachmentPreview,
+                                    onValueChange = onDraftChange,
+                                    onSend = onSend,
+                                    onDiscardDraft = onDiscardDraft,
+                                    onCancelReply = onCancelReply,
+                                    onCancelEdit = onCancelEdit,
+                                )
+                            }
                         }
                     }
                 }
@@ -648,7 +713,7 @@ internal fun ChatScreen(
                 }
             }
             val showTypingFooter = participantActivity.typing && connected && !history.fromCache &&
-                !history.restricted && (!selection.isLocked || privacyAuthorized) && blockControl.canCompose &&
+                !history.restricted && (!selection.isLocked || privacyAuthorized) && messagingAvailable &&
                 !history.isLoading && history.loadedPage > 0 && historyHeightPx >= 2 * footerHeightPx &&
                 (nearLatestMessage || (latestMessageId == null && history.error == null))
             val footerSpace = if (showTypingFooter) typingFooterHeight else 0.dp
@@ -721,6 +786,7 @@ internal fun ChatScreen(
                                 imagePreviewWidth = imagePreviewWidth,
                                 onLongClick = { if (!mediaBusy) onSelectMessage(message) },
                                 session = session, connected = connected, mediaAuthorized = mediaAuthorized,
+                                imageCache = imageCache,
                                 locationSnapshots = locationSnapshots,
                                 requestLocationSnapshot = requestLocationSnapshot,
                                 locationAuthorized = { locationMessageAuthorized(message) },
@@ -790,14 +856,14 @@ internal fun ChatScreen(
             currentUserId = session.userId,
             connected = connected,
             onDismiss = onDismissActions,
-            composerAllowed = blockControl.canCompose,
-            onReply = { if (blockControl.canCompose) onReply(message) },
+            composerAllowed = messagingAvailable,
+            onReply = { if (messagingAuthorized()) onReply(message) },
             onCopy = {
                 clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Message", message.text))
                 android.widget.Toast.makeText(context, "Message copied", android.widget.Toast.LENGTH_SHORT).show()
                 onDismissActions()
             },
-            onEdit = { if (blockControl.canCompose) onEdit(message) },
+            onEdit = { if (messagingAuthorized()) onEdit(message) },
             onInfo = { onMessageInfo(message) },
             onDeleteForMe = { onRequestDelete(message, false) },
             onDeleteForEveryone = { onRequestDelete(message, true) },
@@ -943,6 +1009,7 @@ private fun MessageBubble(
     session: SessionRecord,
     connected: Boolean,
     mediaAuthorized: () -> Boolean,
+    imageCache: ImagePreviewAccess?,
     locationSnapshots: LocationMapSnapshots?,
     requestLocationSnapshot: Boolean,
     locationAuthorized: () -> Boolean,
@@ -1033,7 +1100,7 @@ private fun MessageBubble(
                 MediaMessageContent(
                     message, session, connected, mediaAuthorized,
                     inlineCardColor = insetColor, darkTheme = darkTheme, onMessageLongClick = onLongClick,
-                    imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth,
+                    imageMetadata = imageMetadata, imagePreviewWidth = imagePreviewWidth, imageCache = imageCache,
                     locationSnapshots = locationSnapshots, requestLocationSnapshot = requestLocationSnapshot,
                     locationAuthorized = locationAuthorized,
                 )
@@ -1157,6 +1224,7 @@ private fun MessageComposer(
     darkTheme: Boolean,
     mediaActions: ComposerMediaActions,
     draftControls: @Composable () -> Unit,
+    blockStatusFeedback: @Composable () -> Unit,
     attachmentPreview: DraftAttachmentPreview,
     onValueChange: (String) -> Unit,
     onSend: () -> Unit,
@@ -1329,7 +1397,10 @@ private fun MessageComposer(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState()),
         ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) { draftControls() }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                draftControls()
+                blockStatusFeedback()
+            }
             if (state.editingMessageId != null) {
                 ComposerContextRow("Editing message", state.text.take(80), onCancelEdit)
             } else state.replyPreview?.let { preview ->

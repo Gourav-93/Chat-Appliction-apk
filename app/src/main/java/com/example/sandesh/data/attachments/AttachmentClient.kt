@@ -1,3 +1,4 @@
+// Retrieves and validates authenticated attachment payloads without an HTTP response cache.
 package com.example.sandesh.data.attachments
 
 import android.content.Context
@@ -21,7 +22,7 @@ import java.util.concurrent.TimeUnit
 
 internal data class AttachmentCapabilities(val enabled: Boolean, val maxImageBytes: Long, val maxDocumentBytes: Long,
                                            val maxAttachments: Int, val maxTotalBytes: Long)
-internal class AttachmentFailure(message: String) : IOException(message)
+internal class AttachmentFailure(message: String, val httpStatus: Int? = null) : IOException(message)
 internal object AttachmentClient {
     private const val LocalMax = 25L * 1024 * 1024
     private val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -66,7 +67,7 @@ internal object AttachmentClient {
             429 -> "Too many uploads. Try later."
             503 -> "Attachments disabled or storage unavailable."
             else -> "Attachment request rejected (HTTP ${response.code})."
-        })
+        }, response.code)
     }
     private fun json(response: Response): JSONObject {
         check(response)

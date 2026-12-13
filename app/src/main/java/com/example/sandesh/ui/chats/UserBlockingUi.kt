@@ -47,6 +47,7 @@ import kotlinx.coroutines.launch
 internal class ChatBlockControl {
     var blocked by mutableStateOf<Boolean?>(null)
     var blockedAt by mutableStateOf<String?>(null)
+    var accessDenied by mutableStateOf(false)
     var busy by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var pending by mutableStateOf<Boolean?>(null)
@@ -57,35 +58,61 @@ internal class ChatBlockControl {
 @Composable
 internal fun rememberChatBlockControl(sendOtp: SendOtpViewModel, session: SessionRecord,
                                       selection: ChatSelection, available: Boolean, foreground: Boolean, connected: Boolean,
-                                      revision: Long): ChatBlockControl {
-    val control = remember(session, selection, available) { ChatBlockControl() }
-    LaunchedEffect(session, selection, available, foreground, connected, revision, control.refresh, control.busy) {
-        if (!available || !foreground || control.busy) return@LaunchedEffect
+                                      authorized: Boolean, sensitiveRevision: Long, revision: Long,
+                                      ownsVerification: () -> Boolean): Pair<ChatBlockControl, () -> Boolean> {
+    val control = remember(session, selection, authorized, sensitiveRevision) { ChatBlockControl() }
+    // Keep the last confirmed block UI, but require a fresh check after access or connection changes.
+    val verified = remember(control, available, foreground, connected, revision, control.refresh, control.busy) {
+        mutableStateOf(false)
+    }
+    val latestVerification by rememberUpdatedState(verified)
+    LaunchedEffect(verified) {
+        if (!authorized || !available || !foreground || control.busy || !ownsVerification()) return@LaunchedEffect
+        val refresh = control.refresh
         do {
-            when (val result = sendOtp.getBlockStatus(session, selection.participantId)) {
-                is BlockResult.Success -> { control.blocked = result.value; control.error = null }
-                is BlockResult.Failure -> { control.blocked = null; control.error = result.message }
-                BlockResult.Unauthorized -> { control.blocked = null; return@LaunchedEffect }
+            val result = sendOtp.getBlockStatus(session, selection.participantId)
+            if (verified !== latestVerification || control.busy || control.refresh != refresh || !ownsVerification()) {
+                return@LaunchedEffect
+            }
+            when (result) {
+                is BlockResult.Success -> {
+                    control.blocked = result.value
+                    control.accessDenied = false
+                    control.error = null
+                    verified.value = true
+                }
+                is BlockResult.Failure -> {
+                    verified.value = false
+                    if (control.blocked != true) control.blocked = null
+                    if (result.accessDenied) control.accessDenied = true
+                    control.error = result.message
+                }
+                BlockResult.Unauthorized -> {
+                    verified.value = false
+                    control.accessDenied = true
+                    control.blocked = null
+                    return@LaunchedEffect
+                }
             }
             delay(30_000L)
         } while (connected)
     }
 
     // Load the block event once when confirmed, after a mutation refresh, or on reconnect.
-    LaunchedEffect(control, control.blocked, control.refresh, foreground, connected) {
+    LaunchedEffect(control, control.blocked, control.refresh, available, foreground, connected, control.busy) {
         if (control.blocked != true) {
             control.blockedAt = null
             return@LaunchedEffect
         }
         if (!available || !foreground || !connected || control.busy) return@LaunchedEffect
         val result = sendOtp.loadBlockedUsers(session)
-        if (control.blocked == true && !control.busy && result is BlockResult.Success) {
+        if (control.blocked == true && !control.busy && ownsVerification() && result is BlockResult.Success) {
             control.blockedAt = result.value.firstOrNull {
                 it.userId.equals(selection.participantId, ignoreCase = true)
             }?.blockedAt
         }
     }
-    return control
+    return control to { latestVerification.value }
 }
 
 @Composable
@@ -108,6 +135,7 @@ internal fun BlockedComposer(
     onDelete: () -> Unit,
     onUnblock: () -> Unit,
 ) {
+    if (!control.busy && control.blocked != true && control.error == null) return
     val scheme = MaterialTheme.colorScheme
     val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
     val barColor = if (darkTheme) ChatsCharcoal else Color.White
@@ -129,19 +157,25 @@ internal fun BlockedComposer(
                         canUnblock, onUnblock, Modifier.weight(1f),
                     )
                 }
-                control.error?.let { Text(it, color = scheme.error) }
-            } else if (!control.busy) {
-                Text(control.error ?: "Checking contact settings…", style = MaterialTheme.typography.bodySmall)
-                if (control.error != null) {
-                    TextButton(
-                        onClick = { control.refresh++ },
-                        enabled = connected,
-                        colors = ButtonDefaults.textButtonColors(contentColor = accent),
-                    ) { Text(stringResource(R.string.blocked_users_retry)) }
-                }
             }
+            if (!control.busy) BlockStatusError(control, connected, darkTheme)
         }
     }
+}
+
+@Composable
+internal fun BlockStatusError(control: ChatBlockControl, connected: Boolean, darkTheme: Boolean) {
+    val error = control.error ?: return
+    Text(
+        error,
+        color = if (control.blocked == true) MaterialTheme.colorScheme.error else LocalContentColor.current,
+        style = MaterialTheme.typography.bodySmall,
+    )
+    TextButton(
+        onClick = { control.refresh++ },
+        enabled = connected,
+        colors = ButtonDefaults.textButtonColors(contentColor = if (darkTheme) ChatsDarkAccent else ChatsTeal),
+    ) { Text(stringResource(R.string.blocked_users_retry)) }
 }
 
 @Composable

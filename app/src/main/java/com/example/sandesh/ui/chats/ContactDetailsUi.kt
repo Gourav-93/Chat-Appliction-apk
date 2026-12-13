@@ -3,7 +3,6 @@ package com.example.sandesh.ui.chats
 
 import android.content.Intent
 import android.net.Uri
-import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
@@ -44,10 +43,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
-import com.example.sandesh.data.attachments.AttachmentClient
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.example.sandesh.data.attachments.ImagePreviewAccess
+import com.example.sandesh.data.attachments.ImagePreviewKey
+import com.example.sandesh.data.attachments.ImagePreviewSize
 import com.example.sandesh.data.conversations.ConversationAction
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.contactDisplayName
@@ -62,6 +60,7 @@ private enum class ContactInfoView { Details, Search, Shared, Edit }
 internal fun ContactDetailsPage(
     selection: ChatSelection, alias: String?, session: SessionRecord, history: ChatHistoryState,
     connected: Boolean, ownsContact: () -> Boolean, authorized: () -> Boolean,
+    imageCache: ImagePreviewAccess?,
     onSave: (String) -> Boolean, onDismiss: () -> Unit, onJump: (Int) -> Unit,
     onLoadOlder: () -> Unit, onRetry: () -> Unit,
     actionsEnabled: Boolean, onAction: (ConversationActionRequest) -> Unit, onPrivacy: (() -> Unit)?,
@@ -117,7 +116,10 @@ internal fun ContactDetailsPage(
                             }
                         } else {
                             items(if (filter == SharedContentType.Media) media else docs, key = { it.attachment.id }) { entry ->
-                                MediaMessageContent(entry.message.copy(attachments = listOf(entry.attachment), location = null), session, connected, canAccessMedia)
+                                MediaMessageContent(
+                                    entry.message.copy(attachments = listOf(entry.attachment), location = null),
+                                    session, connected, canAccessMedia, imageCache = imageCache,
+                                )
                             }
                         }
                         if ((when (filter) { SharedContentType.Media -> media.isEmpty(); SharedContentType.Docs -> docs.isEmpty(); SharedContentType.Links -> links.isEmpty() }) && !busy && history.error == null) {
@@ -263,7 +265,7 @@ internal fun ContactDetailsPage(
                                         is SharedPreview.Link -> "link:${preview.href}"
                                     }
                                 }) { preview ->
-                                    SharedPreviewCard(preview, session, connected, canAccessMedia, Modifier.width(112.dp)) {
+                                    SharedPreviewCard(preview, session, connected, canAccessMedia, imageCache, Modifier.width(112.dp)) {
                                         if (stillOwnsContact()) {
                                             filter = preview.type
                                             view = ContactInfoView.Shared
@@ -422,43 +424,18 @@ private fun SharedPreviewCard(
     session: SessionRecord,
     connected: Boolean,
     authorized: () -> Boolean,
+    imageCache: ImagePreviewAccess?,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    val file = (preview as? SharedPreview.File)?.item?.attachment
-    val mayLoad by rememberUpdatedState(newValue = { connected && authorized() })
-    val canLoadImage = preview.type == SharedContentType.Media && file?.isImage == true &&
-        file.isAvailable != false && connected && authorized()
-    var bitmap by remember(session, file?.id) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    LaunchedEffect(session, file?.id, canLoadImage) {
-        if (!canLoadImage || !mayLoad()) {
-            bitmap = null
-            return@LaunchedEffect
-        }
-        val imageFile = requireNotNull(file)
-        try {
-            val bytes = AttachmentClient.download(session, imageFile)
-            try {
-                val decoded = withContext(Dispatchers.Default) {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                    var sample = 1
-                    while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 240) sample *= 2
-                    BitmapFactory.decodeByteArray(
-                        bytes, 0, bytes.size,
-                        BitmapFactory.Options().apply { inSampleSize = sample },
-                    )
-                }
-                bitmap = decoded.takeIf { mayLoad() }
-            } finally {
-                bytes.fill(0)
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            bitmap = null
-        }
-    }
+    val entry = (preview as? SharedPreview.File)?.item
+    val file = entry?.attachment
+    val bitmap = if (entry != null && file?.isImage == true && preview.type == SharedContentType.Media) {
+        rememberImagePreview(
+            ImagePreviewKey(entry.message.conversationId, entry.message.id, file),
+            file, session, ImagePreviewSize.Tile, imageCache, connected, authorized,
+        ).bitmap
+    } else null
     val label = when (preview) {
         is SharedPreview.File -> preview.item.attachment.fileName
         is SharedPreview.Link -> preview.href
@@ -470,7 +447,7 @@ private fun SharedPreviewCard(
         color = MaterialTheme.colorScheme.surfaceVariant,
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            bitmap?.takeIf { canLoadImage }?.let {
+            bitmap?.let {
                 Image(
                     it.asImageBitmap(),
                     contentDescription = label,

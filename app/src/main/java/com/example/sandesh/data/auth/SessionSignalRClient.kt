@@ -208,7 +208,15 @@ internal class SessionSignalRClient(
                 )))
             }
         }, TypingPayload::class.java),
-    ) + listOf("UserOnline", "UserOffline", "PresenceRefresh", "UserBlockStateChanged").map { name ->
+    ) + listOf("UserOnline", "UserOffline").map { name ->
+        connection.on(name, { payload: UserPresencePayload? ->
+            val userId = payload?.userId
+            // A redacted event must invalidate presence even if no participant can be identified.
+            val event = if (userId.isNullOrBlank() || payload?.isOnline == null) ChatActivityEvent.PresenceChanged
+                else ChatActivityEvent.ParticipantPresenceChanged(userId)
+            emitActivity(event)
+        }, UserPresencePayload::class.java)
+    } + listOf("PresenceRefresh", "UserBlockStateChanged").map { name ->
         connection.on(name, { _: Any? -> emitActivity(ChatActivityEvent.PresenceChanged) }, Any::class.java)
     }
 

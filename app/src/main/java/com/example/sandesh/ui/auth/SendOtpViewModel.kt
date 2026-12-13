@@ -16,6 +16,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.sandesh.R
+import com.example.sandesh.data.attachments.ImagePreviewCache
 import com.example.sandesh.data.auth.SecureSessionStore
 import com.example.sandesh.data.auth.SecureSessionStore.Result as StorageResult
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
@@ -115,6 +116,18 @@ internal class SendOtpViewModel(
     private var validationJob: Job? = null
     private var lastValidationAt: Long? = null
     private var expiryJob: Job? = null
+    internal val imagePreviews = ImagePreviewCache(
+        viewModelScope, offlineCache,
+        dashboardMembershipWrite = { session, revision ->
+            dashboardCacheWrite.takeIf { messageHistoryCacheRevision(session) == revision }
+        },
+        onUnauthorized = { session -> onConversationUnauthorized(session) },
+        onInvalidationRequired = { session ->
+            if ((authenticationState as? AuthenticationState.Authenticated)?.session === session) {
+                invalidateOfflineContents()
+            }
+        },
+    )
 
     private val signalRCoordinator = SessionSignalRCoordinator(
         revalidate = { token ->
@@ -134,7 +147,14 @@ internal class SendOtpViewModel(
         },
         onAuthenticationFailure = { owner ->
             viewModelScope.launch { handleSignalRAuthenticationFailure(owner) }
-        }
+        },
+        onMessageDeleted = { owner, conversationId, messageId ->
+            viewModelScope.launch {
+                val current = authenticationState as? AuthenticationState.Authenticated ?: return@launch
+                if (!owner.matches(signalROwner(current.session))) return@launch
+                invalidateMessageImages(current.session, conversationId, messageId)
+            }
+        },
     )
 
     val signalRState = signalRCoordinator.state
@@ -205,6 +225,7 @@ internal class SendOtpViewModel(
         viewModelScope.launch {
             contentRevision.collect { revision ->
                 if (offlineCache?.observeSensitiveRevision(revision.sensitiveVersion) == true) {
+                    imagePreviews.reset()
                     dashboardCacheRevision++
                     offlineCache.flushInvalidation()
                 }
@@ -744,6 +765,7 @@ internal class SendOtpViewModel(
         preparedDashboard = null
         preparingRestoredDashboard = false
         offlineCache?.retire()
+        imagePreviews.reset()
         dashboardCacheRevision++
         viewModelScope.launch { offlineCache?.flushInvalidation() }
     }
@@ -753,6 +775,7 @@ internal class SendOtpViewModel(
         dashboardCacheWrite = null
         preparedDashboard = null
         offlineCache?.invalidateContents()
+        imagePreviews.reset()
         dashboardCacheRevision++
         viewModelScope.launch { offlineCache?.flushInvalidation() }
     }
@@ -916,12 +939,14 @@ internal class SendOtpViewModel(
 
         if (pageNumber == 1 && result.rejectsCachedHistory && cache != null && historyRevision != null) {
             // Retire only this snapshot so reopening the chat cannot replay a refused fallback.
+            imagePreviews.discardConversation(expectedSession, conversationId)
             fun canDiscard() = messageHistoryCacheRevision(expectedSession) == historyRevision
             val ticket = withContext(Dispatchers.IO) { cache.ticket(expectedSession) }
             if (ticket != null) cache.removeHistory(ticket, conversationId, ::canDiscard)
         }
 
         if (result is MessageHistoryResult.Success && cache != null && historyRevision != null) {
+            imagePreviews.reconcile(expectedSession, conversationId, result.messages)
             fun canSave() = messageHistoryCacheRevision(expectedSession) == historyRevision &&
                 contentRevision.value == revision
             // A fast history response may finish before the Normal dashboard membership reaches disk.
@@ -977,10 +1002,21 @@ internal class SendOtpViewModel(
         val owner = currentActivityOwner(expectedSession) ?: return MessageMutationResult.Disconnected
         val ticket = if (com.example.sandesh.data.privacy.PrivacyMemory.active(expectedSession)) null else offlineCache?.ticket(expectedSession)
         val result = signalRCoordinator.deleteMessage(owner, messageId, forEveryone)
-        if (result == MessageMutationResult.Deleted && ticket != null) {
-            offlineCache?.applyMessageDeletion(ticket, conversationId, messageId, forEveryone)
+        if (result == MessageMutationResult.Deleted && currentActivityOwner(expectedSession) != null) {
+            invalidateMessageImages(expectedSession, conversationId, messageId)
+            if (ticket != null) offlineCache?.applyMessageDeletion(ticket, conversationId, messageId, forEveryone)
         }
         return result
+    }
+
+    private suspend fun invalidateMessageImages(session: SessionRecord, conversationId: Int, messageId: Int) {
+        imagePreviews.discardMessage(session, conversationId, messageId)
+        val cache = offlineCache ?: return
+        val ticket = cache.ticket(session) ?: return
+        // If targeted deletion fails, retire the encryption generation rather than reusing that file.
+        if (!cache.removeMessageImages(ticket, conversationId, messageId) && cache.isCurrent(ticket)) {
+            invalidateOfflineContents()
+        }
     }
 
     internal fun canUseMedia(expectedSession: SessionRecord): Boolean =

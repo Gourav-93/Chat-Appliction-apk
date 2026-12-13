@@ -1,6 +1,9 @@
-// Stores encrypted, session-scoped conversation and message snapshots for offline use.
+// Stores encrypted chat history and image renditions for the current authorized session.
 package com.example.sandesh.data.messages
 
+import com.example.sandesh.data.attachments.ImagePreviewKey
+import com.example.sandesh.data.attachments.ImagePreviewRendition
+import com.example.sandesh.data.attachments.ImagePreviewMetrics
 import com.example.sandesh.model.Attachment
 import com.example.sandesh.model.SharedLocation
 
@@ -36,9 +39,17 @@ private const val MaxMessages = 300
 private const val MaxRecordBytes = 8 * 1024 * 1024
 private const val MaxCacheBytes = 64L * 1024 * 1024
 private const val MaxHistories = 100
+internal const val MaxImagePreviewBytes = 18 * 1024 * 1024
+private const val MaxPreviewDiskBytes = 64L * 1024 * 1024
+private const val MaxPreviewDiskEntries = 96
+internal const val MaxImageThumbnailBytes = 5 * 1024 * 1024
+private const val MaxThumbnailDiskBytes = 16L * 1024 * 1024
+private const val MaxThumbnailDiskEntries = 256
 private val diskLock = Any()
 
 internal data class MessageHistoryCacheRevision(val sensitiveRevision: Long, val cacheRevision: Long)
+
+internal enum class ImagePreviewWriteOutcome { Committed, MembershipUnavailable, Rejected, Failed }
 
 internal val MessageHistoryResult.rejectsCachedHistory: Boolean
     get() = this is MessageHistoryResult.InvalidRequest ||
@@ -133,6 +144,13 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
                     val id = file.name.removePrefix("history-").removeSuffix(".cache").toIntOrNull()
                     if (id != null && id !in present && canCommit()) atomic(dir, "history-$id").delete()
                 }
+                val images = File(dir, "images")
+                imageFiles(images).forEach { file ->
+                    val id = file.name.removePrefix("image-").substringBefore('-').toIntOrNull()
+                    if (id != null && id !in present && canCommit()) {
+                        atomic(images, file.name.removeSuffix(".cache")).delete()
+                    }
+                }
             }
             pruneHistories(dir)
             Unit
@@ -168,8 +186,117 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             val snapshot = JSONObject().put("page", maxOf(old?.optInt("page") ?: 0, page)).put("messages", values)
             if (write(dir, ticket, name, snapshot.toString(), canCommit)) {
                 pruneHistories(dir)
+                // Reconcile only messages the server returned; absence from a page proves nothing.
+                val rows = messages.associateBy { it.id }
+                val acceptedNames = mutableMapOf<Int, Set<String>>()
+                val images = File(dir, "images")
+                imageFiles(images).forEach { file ->
+                    val nameParts = file.name.removePrefix("image-").split('-', limit = 3)
+                    if (nameParts.firstOrNull()?.toIntOrNull() != conversationId) return@forEach
+                    val row = rows[nameParts.getOrNull(1)?.toIntOrNull()] ?: return@forEach
+                    if (!canCommit()) return@forEach
+                    val accepted = acceptedNames.getOrPut(row.id) {
+                        if (row.isDeletedForEveryone) emptySet() else row.attachments.asSequence()
+                            .filter { it.isImage && it.isAvailable != false }
+                            .map { imageName(ImagePreviewKey(conversationId, row.id, it), ImagePreviewRendition.Full) }
+                            .toSet()
+                    }
+                    val name = file.name.removeSuffix(".cache")
+                    if (name.removeSuffix("-inline") !in accepted) atomic(images, name).delete()
+                }
             }
             Unit
+        }
+    }
+
+    suspend fun readImagePreview(
+        ticket: Ticket, key: ImagePreviewKey, rendition: ImagePreviewRendition,
+    ): ByteArray? = access(ticket) { dir ->
+        val images = File(dir, "images")
+        val name = imageName(key, rendition)
+        val base = atomic(images, name).baseFile
+        // Skip decrypting the Normal membership snapshot on a definite image miss. AtomicFile can recover a backup.
+        if (!base.isFile && !File(images, "${base.name}.bak").isFile) return@access null
+        if (!knownNormalConversation(dir, ticket, key.conversationId)) return@access null
+        readBytes(images, ticket, name, imageRecordLimit(rendition))?.also {
+            base.setLastModified(System.currentTimeMillis())
+        }
+    }
+
+    // Check disk membership before encoding so a deferred RAM entry can recover without recompressing.
+    suspend fun hasImagePreviewMembership(ticket: Ticket, conversationId: Int): Boolean =
+        access(ticket) { dir -> knownNormalConversation(dir, ticket, conversationId) } == true
+
+    suspend fun saveImagePreview(
+        ticket: Ticket, key: ImagePreviewKey, rendition: ImagePreviewRendition, bytes: ByteArray, isLatest: () -> Boolean,
+    ): ImagePreviewWriteOutcome {
+        val context = kotlin.coroutines.coroutineContext
+        fun canCommit() = context.isActive && isLatest() && isCurrent(ticket)
+        val outcome = access(ticket) { dir ->
+            if (!canCommit()) return@access ImagePreviewWriteOutcome.Rejected
+            if (!knownNormalConversation(dir, ticket, key.conversationId)) {
+                return@access ImagePreviewWriteOutcome.MembershipUnavailable
+            }
+            val images = File(dir, "images")
+            if (!images.isDirectory && !images.mkdir()) return@access ImagePreviewWriteOutcome.Failed
+            if (!writeBytes(images, ticket, imageName(key, rendition), bytes, imageRecordLimit(rendition), ::canCommit)) {
+                return@access if (canCommit()) ImagePreviewWriteOutcome.Failed else ImagePreviewWriteOutcome.Rejected
+            }
+            pruneImagePreviews(images, rendition)
+            ImagePreviewWriteOutcome.Committed
+        }
+        return outcome ?: if (canCommit()) ImagePreviewWriteOutcome.Failed else ImagePreviewWriteOutcome.Rejected
+    }
+
+    suspend fun removeImagePreview(
+        ticket: Ticket, key: ImagePreviewKey, rendition: ImagePreviewRendition? = null,
+    ): Boolean = access(ticket) { dir ->
+        val images = File(dir, "images")
+        val names = if (rendition == null) ImagePreviewRendition.entries.map { imageName(key, it) }
+            else listOf(imageName(key, rendition))
+        names.forEach { atomic(images, it).delete() }
+        images.listFiles().orEmpty().none { file -> names.any { file.name.startsWith("$it.cache") } }
+    } == true
+
+    suspend fun removeMessageImages(ticket: Ticket, conversationId: Int, messageId: Int? = null): Boolean =
+        access(ticket) { dir -> deleteImagePreviews(File(dir, "images"), conversationId, messageId) } == true
+
+    // Keep the Full name unchanged so earlier encrypted previews remain valid for local migration.
+    private fun imageName(key: ImagePreviewKey, rendition: ImagePreviewRendition): String =
+        "image-${key.conversationId}-${key.messageId}-" +
+            sha256("${key.attachmentId}\u0000${key.fileSize}\u0000${key.contentType}\u0000${key.fileName}") +
+            if (rendition == ImagePreviewRendition.Inline) "-inline" else ""
+
+    private fun imageRecordLimit(rendition: ImagePreviewRendition): Int =
+        (if (rendition == ImagePreviewRendition.Inline) MaxImageThumbnailBytes else MaxImagePreviewBytes) + 29
+
+    private fun deleteImagePreviews(images: File, conversationId: Int, messageId: Int?): Boolean {
+        val prefix = if (messageId == null) "image-$conversationId-" else "image-$conversationId-$messageId-"
+        // AtomicFile can leave a base, a backup or a pending file after interrupted writes.
+        val matching = images.listFiles().orEmpty().filter { it.name.startsWith(prefix) }
+        matching.map { it.name.substringBefore(".cache") }.distinct().forEach { atomic(images, it).delete() }
+        return matching.none(File::exists)
+    }
+
+    private fun imageFiles(images: File): List<File> =
+        images.listFiles().orEmpty().filter { it.name.startsWith("image-") && it.name.endsWith(".cache") }
+
+    private fun pruneImagePreviews(images: File, rendition: ImagePreviewRendition) {
+        val inline = rendition == ImagePreviewRendition.Inline
+        val byteLimit = if (inline) MaxThumbnailDiskBytes else MaxPreviewDiskBytes
+        val entryLimit = if (inline) MaxThumbnailDiskEntries else MaxPreviewDiskEntries
+        val files = imageFiles(images).filter { it.name.endsWith("-inline.cache") == inline }.sortedBy { it.lastModified() }
+        var total = files.sumOf { it.length() }
+        var count = files.size
+        for (file in files) {
+            if (count <= entryLimit && total <= byteLimit) break
+            val bytes = file.length()
+            atomic(images, file.name.removeSuffix(".cache")).delete()
+            ImagePreviewMetrics.increment(
+                if (inline) ImagePreviewMetrics.Counter.ThumbnailDiskEvictions else ImagePreviewMetrics.Counter.FullDiskEvictions,
+            )
+            total -= bytes
+            count--
         }
     }
 
@@ -178,6 +305,7 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         access(ticket) { dir ->
             if (context.isActive && isLatest() && isCurrent(ticket)) {
                 atomic(dir, "history-$conversationId").delete()
+                deleteImagePreviews(File(dir, "images"), conversationId, null)
             }
         }
     }
@@ -260,7 +388,10 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
                 // No other session's snapshots may be reused.
                 root.listFiles()?.filter { it != dir }?.forEach { it.deleteRecursively() }
                 val result = block(dir)
-                result.takeIf { isCurrent(ticket) }
+                if (isCurrent(ticket)) result else {
+                    (result as? ByteArray)?.fill(0)
+                    null
+                }
             } catch (_: Exception) {
                 // Storage failure must not break online messaging or expose plaintext.
                 null
@@ -305,10 +436,14 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
     private fun aad(ticket: Ticket, name: String) = "sandesh-offline-v1:${ticket.namespace}:$name".toByteArray(Charsets.UTF_8)
 
     private fun read(dir: File, ticket: Ticket, name: String): String? {
-        val file = atomic(dir, name)
+        val plain = readBytes(dir, ticket, name, MaxRecordBytes) ?: return null
+        return try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+    }
+
+    private fun readBytes(dir: File, ticket: Ticket, name: String, sizeLimit: Int): ByteArray? {
         return try {
-            val raw = file.openRead().use { input ->
-                if (input.channel.size() !in 29L..MaxRecordBytes.toLong()) return null
+            val raw = atomic(dir, name).openRead().use { input ->
+                if (input.channel.size() !in 29L..sizeLimit.toLong()) return null
                 input.readBytes()
             }
             if (raw[0] != CacheVersion) return null
@@ -316,39 +451,41 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(1, 13)))
             cipher.updateAAD(aad(ticket, name))
-            val plain = cipher.doFinal(raw, 13, raw.size - 13)
-            try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+            cipher.doFinal(raw, 13, raw.size - 13)
         } catch (_: Exception) { null }
     }
 
     private fun write(
         dir: File, ticket: Ticket, name: String, value: String, canCommit: () -> Boolean = { true },
     ): Boolean {
-        if (!isCurrent(ticket) || !canCommit()) return false
         val plain = value.toByteArray(Charsets.UTF_8)
+        return try { writeBytes(dir, ticket, name, plain, MaxRecordBytes, canCommit) } finally { plain.fill(0) }
+    }
+
+    private fun writeBytes(
+        dir: File, ticket: Ticket, name: String, plain: ByteArray, sizeLimit: Int, canCommit: () -> Boolean,
+    ): Boolean {
+        if (!isCurrent(ticket) || !canCommit() || plain.size > sizeLimit - 29) return false
+        val key = encryptionKey(true) ?: return false
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        if (cipher.iv.size != 12) return false
+        cipher.updateAAD(aad(ticket, name))
+        val raw = byteArrayOf(CacheVersion) + cipher.iv + cipher.doFinal(plain)
+        val file = atomic(dir, name)
+        val stream = file.startWrite()
         try {
-            if (plain.size > MaxRecordBytes - 29) return false
-            val key = encryptionKey(true) ?: return false
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            if (cipher.iv.size != 12) return false
-            cipher.updateAAD(aad(ticket, name))
-            val raw = byteArrayOf(CacheVersion) + cipher.iv + cipher.doFinal(plain)
-            val file = atomic(dir, name)
-            val stream = file.startWrite()
-            try {
-                stream.write(raw)
-                if (!isCurrent(ticket) || !canCommit()) {
-                    file.failWrite(stream)
-                    return false
-                }
-                file.finishWrite(stream)
-                return true
-            } catch (failure: Exception) {
+            stream.write(raw)
+            if (!isCurrent(ticket) || !canCommit()) {
                 file.failWrite(stream)
-                throw failure
+                return false
             }
-        } finally { plain.fill(0) }
+            file.finishWrite(stream)
+            return true
+        } catch (failure: Exception) {
+            file.failWrite(stream)
+            throw failure
+        }
     }
 
     private fun readArray(dir: File, ticket: Ticket, name: String) = read(dir, ticket, name)?.let(::JSONArray)

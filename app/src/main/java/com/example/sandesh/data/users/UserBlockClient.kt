@@ -1,3 +1,4 @@
+// Calls the authenticated REST endpoints for blocking and block status.
 package com.example.sandesh.data.users
 
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
@@ -61,7 +62,7 @@ internal object UserBlockClient {
                 when (code) {
                     200 -> BlockResult.Success(parse(connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }))
                     401 -> BlockResult.Unauthorized
-                    403, 404 -> BlockResult.Failure("Contact or block settings unavailable.")
+                    403, 404 -> BlockResult.Failure("Contact or block settings unavailable.", accessDenied = true)
                     400 -> BlockResult.Failure("Invalid block request.")
                     429 -> BlockResult.Failure("Too many requests. Try again.")
                     else -> BlockResult.Failure("Unable to update block settings. HTTP $code")

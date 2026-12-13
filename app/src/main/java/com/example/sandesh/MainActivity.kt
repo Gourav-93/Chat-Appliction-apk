@@ -102,6 +102,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.sandesh.data.conversations.ConversationSection
+import com.example.sandesh.data.attachments.ImagePreviewAccess
 import com.example.sandesh.data.messages.MessageHistoryCacheRevision
 import com.example.sandesh.data.messages.MessageHistoryResult
 import com.example.sandesh.data.messages.OfflineChatCache
@@ -820,30 +821,74 @@ private fun AuthenticationContent(
                     LaunchedEffect(selectedChat) { chat.closeConversation() }
                 }
                 selectedChat != null -> {
-                    val blockControl = rememberChatBlockControl(sendOtp, state.session, selectedChat,
-                        available = (!selectedChat.isLocked || privateAuthorized) && !chat.history.restricted &&
-                                (chat.history.loadedPage > 0 || chat.history.fromCache),
-                        foreground = foreground,
-                        connected = signalRState == SessionSignalRConnectionState.Connected,
-                        revision = activity.presenceRevision)
-                    BackHandler { if (!blockControl.busy) chat.closeConversation() }
-                    val participantActivity = observeParticipantActivity(
-                        sendOtp, state.session, chat, selectedChat, activity,
-                        signalRState == SessionSignalRConnectionState.Connected, foreground,
-                        typingAllowed = blockControl.canCompose,
-                        privacyAuthorized = privateAuthorized,
-                    )
-                    val locationSensitiveRevision = contentRevision.sensitiveVersion
-                    val authorizeLocationSend = {
-                        latestForeground && blockControl.canCompose && chat.selection === selectedChat &&
-                            !chatActionBusy && !privacy.busy &&
-                            sendOtp.contentRevision.value.sensitiveVersion == locationSensitiveRevision &&
-                            (!selectedChat.isLocked || privacy.grant?.valid() == true) &&
-                            sendOtp.canUseMedia(state.session)
-                    }
                     val contactInfoAuthorized = {
                         ownsSelectedChat(state.session, selectedChat) &&
                             sendOtp.contentRevision.value.sensitiveVersion == dashboardSensitiveRevision
+                    }
+                    val connected = signalRState == SessionSignalRConnectionState.Connected
+                    val blockRevision = activity.presenceInvalidationRevision
+                    val (blockControl, isBlockStatusVerified) = rememberChatBlockControl(
+                        sendOtp, state.session, selectedChat,
+                        available = chat.history.loadedPage > 0 || chat.history.fromCache,
+                        foreground = foreground,
+                        connected = connected,
+                        authorized = contactInfoAuthorized(),
+                        sensitiveRevision = dashboardSensitiveRevision,
+                        revision = blockRevision,
+                        ownsVerification = {
+                            contactInfoAuthorized() && latestForeground &&
+                                (sendOtp.signalRState.value == SessionSignalRConnectionState.Connected) == connected &&
+                                sendOtp.chatActivity.value.presenceInvalidationRevision == blockRevision
+                        },
+                    )
+                    // A system picker can pause a Normal chat without changing who owns its result.
+                    val ownsMediaSelection = {
+                        contactInfoAuthorized() && blockControl.blocked != true && !blockControl.accessDenied
+                    }
+                    val messagingAuthorized = {
+                        contactInfoAuthorized() && latestForeground && blockControl.canCompose && isBlockStatusVerified() &&
+                            sendOtp.chatActivity.value.presenceInvalidationRevision == blockRevision &&
+                            sendOtp.signalRState.value == SessionSignalRConnectionState.Connected &&
+                            !chat.history.fromCache && chat.history.loadedPage > 0
+                    }
+                    BackHandler { if (!blockControl.busy) chat.closeConversation() }
+                    val participantActivity = observeParticipantActivity(
+                        sendOtp, state.session, chat, selectedChat, activity, connected, foreground,
+                        typingAllowed = messagingAuthorized(),
+                        privacyAuthorized = privateAuthorized,
+                        sensitiveRevision = dashboardSensitiveRevision,
+                        presenceAuthorized = {
+                            contactInfoAuthorized() && latestForeground &&
+                                sendOtp.signalRState.value == SessionSignalRConnectionState.Connected
+                        },
+                    )
+                    val locationSensitiveRevision = contentRevision.sensitiveVersion
+                    val authorizeLocationSend = {
+                        messagingAuthorized() && !chatActionBusy && !privacy.busy &&
+                            (!selectedChat.isLocked || privacy.grant?.valid() == true) &&
+                            sendOtp.canUseMedia(state.session)
+                    }
+                    val canDownloadMedia = {
+                        sendOtp.canUseMedia(state.session) && chat.selection === selectedChat &&
+                            !chat.history.fromCache && !chat.history.restricted &&
+                            (!selectedChat.isLocked || privacy.grant?.valid() == true)
+                    }
+                    val imageCache = remember(state.session, selectedChat, historyCacheRevision) {
+                        historyCacheRevision?.takeIf { selectedChat.isNormal }?.let { revision ->
+                            ImagePreviewAccess(
+                                sendOtp.imagePreviews, state.session, revision,
+                                scopeValid = {
+                                    sendOtp.messageHistoryCacheRevision(state.session) == revision &&
+                                        contactArchiveOverride != true
+                                },
+                                readable = { key ->
+                                    chat.selection === selectedChat && !chat.history.restricted &&
+                                        key.conversationId == selectedChat.conversationId &&
+                                        chat.history.messages.any(key::matches)
+                                },
+                                downloadable = canDownloadMedia,
+                            )
+                        }
                     }
                     val chatPane: @Composable (Modifier) -> Unit = { paneModifier ->
                         ChatScreen(
@@ -891,14 +936,25 @@ private fun AuthenticationContent(
                         actions = chat.actions,
                         participantActivity = participantActivity,
                         receipts = activity.receipts,
-                        connected = signalRState == SessionSignalRConnectionState.Connected,
-                        onDraftChange = { value -> onInteraction(); chat.updateDraft(value) },
+                        connected = connected,
+                        messagingAuthorized = messagingAuthorized,
+                        ownsMediaSelection = ownsMediaSelection,
+                        onDraftChange = { value ->
+                            val localDraft = selectedChat.isNormal && contactArchiveOverride != true
+                            if (contactInfoAuthorized() && !blockControl.busy && blockControl.blocked != true &&
+                                (localDraft || blockControl.canCompose)
+                            ) {
+                                onInteraction()
+                                chat.updateDraft(value)
+                            }
+                        },
                         onSend = {
-                            if (blockControl.canCompose) {
+                            if (messagingAuthorized()) {
                                 chat.submitComposer(sendGateway, mutationGateway, mediaGateway, attachmentTransferGateway)
                             }
                         },
-                        mediaAuthorized = { sendOtp.canUseMedia(state.session) && chat.selection == selectedChat && !chat.history.restricted && (!selectedChat.isLocked || privateAuthorized) },
+                        mediaAuthorized = canDownloadMedia,
+                        imageCache = imageCache,
                         locationSnapshotsForeground = foreground,
                         locationMessageAuthorized = { message ->
                             val owner = sendOtp.authenticationState as? AuthenticationState.Authenticated
@@ -911,7 +967,10 @@ private fun AuthenticationContent(
                                 message.conversationId == selectedChat.conversationId &&
                                 chat.history.messages.any { it.id == message.id && !it.isDeletedForEveryone && it.location == message.location }
                         },
-                        onAttachment = { if (blockControl.canCompose) chat.addAttachment(state.session, selectedChat.conversationId, it) },
+                        onAttachment = {
+                            ownsMediaSelection() && messagingAuthorized() &&
+                                chat.addAttachment(state.session, selectedChat.conversationId, it)
+                        },
                         onRemoveAttachment = chat::removeAttachment,
                         onSendLocation = { point ->
                             chat.sendDirectLocation(state.session, selectedChat, point, mediaGateway, authorizeLocationSend)

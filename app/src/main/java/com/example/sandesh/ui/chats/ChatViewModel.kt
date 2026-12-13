@@ -194,11 +194,12 @@ internal class ChatViewModel(
         if (text.length <= 5000) updateComposer(composer.copy(text = text, error = null, operationId = null))
     }
 
-    fun addAttachment(expectedSession: SessionRecord, conversationId: Int, item: AttachmentDraft) {
+    fun addAttachment(expectedSession: SessionRecord, conversationId: Int, item: AttachmentDraft): Boolean {
         if (boundSession !== expectedSession || selection?.conversationId != conversationId ||
             history.restricted || composer.sending || composer.uncertain || composer.editingMessageId != null ||
-            composer.attachments.any { it.key == item.key }) return
+            composer.attachments.any { it.key == item.key }) return false
         updateComposer(composer.copy(attachments = composer.attachments + item, operationId = null, error = null))
+        return true
     }
 
     fun removeAttachment(key: String) {
