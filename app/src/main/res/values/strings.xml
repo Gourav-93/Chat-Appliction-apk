@@ -248,6 +248,8 @@
     <string name="privacy_code_done">Done</string>
     <string name="privacy_save_code_pin_description">Enter your existing Privacy PIN to save your secret code.</string>
     <string name="privacy_set_pin">Set privacy PIN</string>
+    <string name="privacy_set_pin_action">Set PIN</string>
+    <string name="privacy_pin_set_success">Privacy PIN set successfully.</string>
     <string name="privacy_change_pin">Change privacy PIN</string>
     <string name="privacy_change_pin_description">Enter your current PIN and choose a new one. Locked Chats will close.</string>
     <string name="privacy_current_pin">Current PIN</string>

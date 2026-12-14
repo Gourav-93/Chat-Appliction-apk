@@ -107,7 +107,7 @@ internal class PrivacyUiState {
             PrivacyOperation.Remove -> {
                 if (currentNotice?.isSuccess == true) currentNotice = null
             }
-            PrivacyOperation.Change, PrivacyOperation.Disable -> Unit
+            PrivacyOperation.Setup, PrivacyOperation.Change, PrivacyOperation.Disable -> Unit
             else -> currentNotice = Notice("${operation.title}: updated.", isSuccess = true)
         }
     }
@@ -124,6 +124,7 @@ internal fun PrivacyDialogs(
     settingsConfirmed: () -> Boolean,
     onGrant: suspend (PrivacyGrant, () -> Boolean) -> Boolean,
     onExit: (returningAfterShow: Boolean) -> Unit,
+    onSetupSuccess: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val resources = LocalResources.current
@@ -398,11 +399,13 @@ internal fun PrivacyDialogs(
                                 onExit(returningAfterShow)
                                 sendOtp.invalidatePrivacyContents(session)
                             }
+                            val setupCompleted = op == PrivacyOperation.Setup && state.prompt === prompt
                             state.prompt = null
                             state.updateSuccessNotice(op)
                             if (state.showSettings && op in setOf(PrivacyOperation.Hide, PrivacyOperation.Show, PrivacyOperation.Disable, PrivacyOperation.Code)) {
                                 state.refreshSettings()
                             } else state.reload++
+                            if (setupCompleted) onSetupSuccess()
                         }
                     } catch (cancel: CancellationException) { throw cancel }
                     catch (failure: PrivacyFailure) {
@@ -443,8 +446,8 @@ internal fun PrivacyDialogs(
                         },
                     )
                 }
-            } else if (creatingCode || op == PrivacyOperation.Unlock || op == PrivacyOperation.Change ||
-                op == PrivacyOperation.Disable || op == PrivacyOperation.Lock
+            } else if (creatingCode || op == PrivacyOperation.Setup || op == PrivacyOperation.Unlock ||
+                op == PrivacyOperation.Change || op == PrivacyOperation.Disable || op == PrivacyOperation.Lock
             ) {
                 var resetConfirmed by remember { mutableStateOf(false) }
                 val confirmReset = op == PrivacyOperation.Disable && !resetConfirmed
@@ -460,11 +463,13 @@ internal fun PrivacyDialogs(
                         }
                     },
                 ) { fieldColors ->
-                    PinField(
-                        stringResource(if (op == PrivacyOperation.Change) R.string.privacy_current_pin else R.string.privacy_pin_label),
-                        pin, { pin = it }, !state.busy, fieldColors,
-                    )
-                    if (op == PrivacyOperation.Change) {
+                    if (op != PrivacyOperation.Setup) {
+                        PinField(
+                            stringResource(if (op == PrivacyOperation.Change) R.string.privacy_current_pin else R.string.privacy_pin_label),
+                            pin, { pin = it }, !state.busy, fieldColors,
+                        )
+                    }
+                    if (op == PrivacyOperation.Setup || op == PrivacyOperation.Change) {
                         PinField(stringResource(R.string.privacy_new_pin), newPin, { newPin = it }, !state.busy, fieldColors)
                         PinField(stringResource(R.string.privacy_confirm_pin), confirm, { confirm = it }, !state.busy, fieldColors)
                     }
@@ -474,11 +479,7 @@ internal fun PrivacyDialogs(
                     title = { Text(op.title) }, text = {
                         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (op == PrivacyOperation.Remove) Text("Remove protection from this chat? Its archive setting will be preserved.")
-                            else if (op != PrivacyOperation.Setup) PinField("Current PIN", pin, { pin = it }, !state.busy)
-                            if (op == PrivacyOperation.Setup) {
-                                PinField("New PIN", newPin, { newPin = it }, !state.busy)
-                                PinField("Confirm PIN", confirm, { confirm = it }, !state.busy)
-                            }
+                            else PinField("Current PIN", pin, { pin = it }, !state.busy)
                             if (op == PrivacyOperation.Code) {
                                 OutlinedTextField(code, { code = it }, label = { Text("Secret Code") }, singleLine = true,
                                     visualTransformation = PasswordVisualTransformation(), enabled = !state.busy)
@@ -812,8 +813,10 @@ private fun PrivacyPinModal(
     val accent = if (darkTheme) ChatsDarkAccent else ChatsTeal
     val foreground = if (darkTheme) scheme.onSurface else ChatsCharcoal
     val input = if (darkTheme) scheme.surfaceContainerHighest else ChatsMint
+    val setupPin = operation == PrivacyOperation.Setup
     val changePin = operation == PrivacyOperation.Change
     val title = when {
+        setupPin -> R.string.privacy_set_pin
         operation == PrivacyOperation.Lock -> R.string.privacy_lock_chat_title
         operation == PrivacyOperation.Unlock -> R.string.privacy_unlock_title
         changePin -> R.string.privacy_change_pin
@@ -821,6 +824,7 @@ private fun PrivacyPinModal(
         else -> R.string.privacy_verify_pin_title
     }
     val description = when {
+        setupPin -> null
         operation == PrivacyOperation.Lock -> R.string.privacy_lock_chat_description
         operation == PrivacyOperation.Unlock -> R.string.privacy_unlock_description
         changePin -> R.string.privacy_change_pin_description
@@ -829,6 +833,7 @@ private fun PrivacyPinModal(
         else -> R.string.privacy_verify_pin_description
     }
     val action = when {
+        setupPin -> R.string.privacy_set_pin_action
         operation == PrivacyOperation.Lock -> R.string.privacy_lock_chat_title
         operation == PrivacyOperation.Unlock -> R.string.privacy_unlock_action
         changePin -> R.string.privacy_change_pin_action
@@ -843,11 +848,11 @@ private fun PrivacyPinModal(
         onDismiss = onDismiss,
         onConfirm = onConfirm,
         busy = busy,
-        showCancel = operation == PrivacyOperation.Lock,
+        showCancel = setupPin || operation == PrivacyOperation.Lock,
         scrollKey = confirmReset,
         securePolicy = if (operation == PrivacyOperation.Code) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
     ) {
-        Text(stringResource(description), style = MaterialTheme.typography.bodyMedium)
+        description?.let { Text(stringResource(it), style = MaterialTheme.typography.bodyMedium) }
         if (confirmReset) {
             PrivacyNote(R.string.privacy_reset_code_note)
         } else {

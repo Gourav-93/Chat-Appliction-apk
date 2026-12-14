@@ -81,6 +81,7 @@ private class DeviceFix(
 @Composable
 internal fun LocationSelectionScreen(
     darkTheme: Boolean,
+    sendEnabled: Boolean,
     onBack: () -> Unit,
     onSelect: (SharedLocation) -> Unit,
 ) {
@@ -348,7 +349,7 @@ internal fun LocationSelectionScreen(
 
                     Button(
                         onClick = {
-                            if (status == LocationStatus.Ready && currentFix != null) {
+                            if (sendEnabled && status == LocationStatus.Ready && currentFix != null) {
                                 // Recheck device settings and the Android grant before handing off to chat.
                                 if (context.hasLocationPermission() && isDeviceLocationOn()) {
                                     onSelect(currentFix.point)
@@ -360,7 +361,7 @@ internal fun LocationSelectionScreen(
                                 }
                             }
                         },
-                        enabled = currentFix != null && status == LocationStatus.Ready,
+                        enabled = sendEnabled && currentFix != null && status == LocationStatus.Ready,
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accent,

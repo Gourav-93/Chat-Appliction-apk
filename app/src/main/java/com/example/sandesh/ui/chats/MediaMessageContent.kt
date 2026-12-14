@@ -1,8 +1,7 @@
-// Renders chat attachments and locations, including full-screen image viewing and file export.
+// Renders chat attachments, cached image previews, fullscreen viewing, and file export.
 package com.example.sandesh.ui.chats
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -55,6 +54,11 @@ import com.example.sandesh.R
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
 import com.example.sandesh.data.attachments.AttachmentClient
 import com.example.sandesh.data.attachments.AttachmentFailure
+import com.example.sandesh.data.attachments.ImagePreviewAccess
+import com.example.sandesh.data.attachments.ImagePreviewKey
+import com.example.sandesh.data.attachments.ImagePreviewMetrics
+import com.example.sandesh.data.attachments.ImagePreviewSize
+import com.example.sandesh.data.attachments.loadLiveImagePreview
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.Attachment
 import com.example.sandesh.ui.maps.LocationMapSnapshots
@@ -64,13 +68,88 @@ import com.example.sandesh.ui.theme.ChatsDarkAccent
 import com.example.sandesh.ui.theme.ChatsTeal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlin.math.roundToInt
 
-private val previewDownloads = Semaphore(2)
+internal data class ImagePreviewState(val bitmap: Bitmap?, val loading: Boolean, val error: String?)
+
+private class PreviewTiming(val started: Long = ImagePreviewMetrics.startRender()) {
+    var initialRamHit = false
+    var reported = false
+}
+
+@Composable
+internal fun rememberImagePreview(
+    key: ImagePreviewKey, item: Attachment, session: SessionRecord, size: ImagePreviewSize,
+    cache: ImagePreviewAccess?, connected: Boolean, authorized: () -> Boolean, retry: Int = 0,
+): ImagePreviewState {
+    val latestAuthorized by rememberUpdatedState(authorized)
+    val latestConnected by rememberUpdatedState(connected)
+    val liveAllowed = connected && authorized()
+    val latestLiveAllowed by rememberUpdatedState(liveAllowed)
+    val allowed = item.isAvailable != false && (cache?.canRead(key) ?: liveAllowed)
+    val timing = remember(session, key, size, cache) { PreviewTiming() }
+    var bitmap by remember(session, key, size, cache) {
+        mutableStateOf(cache?.peek(key, size).also { timing.initialRamHit = it != null })
+    }
+    var loading by remember(session, key, size, cache) { mutableStateOf(true) }
+    var error by remember(session, key, size, cache) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(session, key, size, cache, allowed, retry) {
+        if (!allowed) {
+            bitmap = null
+            loading = false
+            error = null
+            return@LaunchedEffect
+        }
+        if (bitmap != null) {
+            loading = false
+            cache?.recoverPersistence(key, size)
+            return@LaunchedEffect
+        }
+
+        do {
+            val startedOnline = latestLiveAllowed
+            loading = true
+            error = null
+            try {
+                bitmap = if (cache != null) cache.load(key, item, size)
+                    else loadLiveImagePreview(session, item, size) { latestConnected && latestAuthorized() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                error = (failure as? AttachmentFailure)?.message ?: "Preview failed."
+            } finally {
+                loading = false
+            }
+            if (bitmap != null || cache == null) break
+            if (startedOnline && latestLiveAllowed && error == null) {
+                // A completed miss can be retried; it must not leave an idle Loading image label.
+                error = "Preview failed."
+            }
+
+            // Only a miss waits for a reconnect. A connectivity change never cancels a local read.
+            var sawUnavailable = !startedOnline && error == null
+            snapshotFlow { latestLiveAllowed }.first { available ->
+                if (!available) sawUnavailable = true
+                available && sawUnavailable
+            }
+        } while (true)
+    }
+    val ready = if (allowed) bitmap ?: cache?.peek(key, size) else null
+    // Draw a resident rendition while the exact preview size is prepared.
+    val visible = ready ?: if (allowed) cache?.drawingFallback(key, size) else null
+    if (visible != null && !timing.reported) {
+        SideEffect {
+            timing.reported = true
+            if (timing.initialRamHit) cache?.recordRamHit(size)
+            ImagePreviewMetrics.previewCommitted(timing.started)
+        }
+    }
+    return ImagePreviewState(visible, allowed && loading && ready == null, error)
+}
 
 @Composable
 internal fun MediaMessageContent(
@@ -86,6 +165,7 @@ internal fun MediaMessageContent(
     locationSnapshots: LocationMapSnapshots? = null,
     requestLocationSnapshot: Boolean = false,
     locationAuthorized: () -> Boolean = { false },
+    imageCache: ImagePreviewAccess? = null,
 ) {
     if (message.isDeletedForEveryone) return
     message.location?.let { point ->
@@ -100,34 +180,40 @@ internal fun MediaMessageContent(
         )
     }
     val images = message.attachments.filter { it.isImage && it.isAvailable != false }
-    val viewerAllowed = connected && authorized()
-    // Start with no selection after access changes so a restored grant cannot reopen an old viewer.
-    var activeImage by remember(message.id, session, viewerAllowed) { mutableStateOf<String?>(null) }
+    fun imageKey(item: Attachment) = ImagePreviewKey(message.conversationId, message.id, item)
+    fun canOpen(item: Attachment) = imageCache?.canRead(imageKey(item)) ?: (connected && authorized())
+    val previewAllowed = images.any(::canOpen)
+    // Changing the authorization scope also drops the active fullscreen selection.
+    var activeImage by remember(message.id, session, imageCache, previewAllowed) { mutableStateOf<String?>(null) }
     val selectedImage = activeImage
-    val index = images.indexOfFirst { it.id == selectedImage }
+    val index = images.indexOfFirst { it.id == selectedImage && canOpen(it) }
     message.attachments.forEach { item ->
         key(session, item.id) {
             AttachmentRow(
                 item, session, connected, authorized,
+                imageKey = imageKey(item),
+                imageCache = imageCache,
                 cardColor = inlineCardColor,
                 darkTheme = darkTheme,
                 onMessageLongClick = onMessageLongClick,
                 imageMetadata = imageMetadata,
                 imagePreviewWidth = imagePreviewWidth,
             ) {
-                if (connected && authorized()) activeImage = item.id
+                if (canOpen(item)) activeImage = item.id
             }
+
         }
     }
-    if (index >= 0 && viewerAllowed && inlineCardColor != null) {
+    if (index >= 0 && inlineCardColor != null) {
         val image = images[index]
         val closeViewer = { activeImage = null }
         ChatImageViewerWindow(onDismiss = closeViewer) {
             key(session, image.id) {
-                AttachmentRow(image, session, connected, authorized, viewer = true, onCloseViewer = closeViewer)
+                AttachmentRow(image, session, connected, authorized,
+                    imageKey = imageKey(image), imageCache = imageCache, viewer = true, onCloseViewer = closeViewer)
             }
         }
-    } else if (index >= 0 && viewerAllowed) {
+    } else if (index >= 0) {
         // Keep the shared media viewer in Contact Details on its existing presentation.
         Dialog(onDismissRequest = { activeImage = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
             Surface(Modifier.fillMaxWidth().padding(12.dp), shape = MaterialTheme.shapes.large) {
@@ -137,7 +223,8 @@ internal fun MediaMessageContent(
                         TextButton(onClick = { activeImage = null }) { Text("Close") }
                     }
                     key(session, images[index].id) {
-                        AttachmentRow(images[index], session, connected, authorized, viewer = true)
+                        AttachmentRow(images[index], session, connected, authorized,
+                            imageKey = imageKey(images[index]), imageCache = imageCache, viewer = true)
                     }
                     if (images.size > 1) Row(verticalAlignment = Alignment.CenterVertically) {
                         TextButton(enabled = index > 0, onClick = { activeImage = images[index - 1].id }) { Text("Previous") }
@@ -159,6 +246,8 @@ private fun AttachmentRow(
     session: SessionRecord,
     connected: Boolean,
     authorized: () -> Boolean,
+    imageKey: ImagePreviewKey,
+    imageCache: ImagePreviewAccess?,
     viewer: Boolean = false,
     onCloseViewer: (() -> Unit)? = null,
     cardColor: Color? = null,
@@ -172,87 +261,65 @@ private fun AttachmentRow(
     val scope = rememberCoroutineScope()
     val permitted by rememberUpdatedState(authorized)
     val online by rememberUpdatedState(connected)
-    var busy by remember { mutableStateOf(false) }
+    var exporting by remember { mutableStateOf(false) }
     val status = remember { mutableStateOf<String?>(null) }
     var error by status
     val saveStatus = if (onCloseViewer == null) status else remember { mutableStateOf<String?>(null) }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var confirm by remember { mutableStateOf(false) }
     var retryPreview by remember { mutableIntStateOf(0) }
+    fun mayExport() = online && permitted() && (!item.isImage || imageCache?.canRead(imageKey) != false)
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
-        if (uri != null && online && permitted() && !busy) {
-            busy = true; saveStatus.value = null
+        if (uri != null && mayExport() && !exporting) {
+            exporting = true; saveStatus.value = null
             scope.launch {
                 try {
                     val bytes = AttachmentClient.download(session, item)
                     try {
-                        if (!online || !permitted()) throw AttachmentFailure("Access changed.")
+                        if (!mayExport()) throw AttachmentFailure("Access changed.")
                         withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri, "w")?.use { it.write(bytes) }
                             ?: throw AttachmentFailure("Unable to save file.") }
                         saveStatus.value = "File saved to selected location."
                     } finally { bytes.fill(0) }
                 } catch (c: CancellationException) { throw c }
                 catch (e: Exception) { saveStatus.value = (e as? AttachmentFailure)?.message ?: "Download failed." }
-                finally { busy = false }
+                finally { exporting = false }
             }
         }
     }
     val accessAllowed = connected && authorized()
-    val canPreview = accessAllowed && item.isImage && item.isAvailable != false
-    LaunchedEffect(item.id, canPreview, retryPreview, viewer) {
-        if (!canPreview) { bitmap = null; return@LaunchedEffect }
-        busy = true; error = null
-        try {
-            previewDownloads.withPermit {
-                if (!online || !permitted()) return@withPermit
-                val bytes = AttachmentClient.download(session, item)
-                try {
-                    val result = withContext(Dispatchers.Default) {
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) throw AttachmentFailure("Invalid image.")
-                        var sample = 1
-                        val inlinePreview = !viewer && cardColor != null
-                        val edgeLimit = when {
-                            viewer -> 2048
-                            inlinePreview -> 1536
-                            else -> 512
-                        }
-                        // Allow sharper inline crops while keeping their decoded memory bounded.
-                        val pixelLimit = if (inlinePreview) 1_048_576L else Long.MAX_VALUE
-                        while (bounds.outWidth / sample > edgeLimit || bounds.outHeight / sample > edgeLimit ||
-                            (bounds.outWidth / sample).toLong() * (bounds.outHeight / sample) > pixelLimit
-                        ) sample *= 2
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                            ?: throw AttachmentFailure("Invalid image.")
-                    }
-                    if (online && permitted()) bitmap = result
-                } finally { bytes.fill(0) }
-            }
-        } catch (c: CancellationException) { throw c }
-        catch (e: Exception) { error = (e as? AttachmentFailure)?.message ?: "Preview failed." }
-        finally { busy = false }
+    val previewSize = when {
+        viewer -> ImagePreviewSize.Full
+        cardColor != null -> ImagePreviewSize.Inline
+        else -> ImagePreviewSize.Shared
     }
+    val previewState = if (item.isImage) {
+        rememberImagePreview(imageKey, item, session, previewSize, imageCache, connected, authorized, retryPreview)
+    } else ImagePreviewState(null, false, null)
+    val bitmap = previewState.bitmap
+    val busy = previewState.loading || exporting
+    val canPreview = item.isImage && item.isAvailable != false && (imageCache?.canRead(imageKey) ?: accessAllowed)
     when {
         onCloseViewer != null -> ChatImageViewerContent(
-            bitmap = bitmap?.takeIf { canPreview },
-            previewError = error,
+            bitmap = bitmap,
+            previewError = previewState.error ?: if (!previewState.loading && bitmap == null) {
+                stringResource(if (connected) R.string.chat_attachment_unavailable else R.string.chats_connection_offline)
+            } else null,
             saveNotice = saveStatus.value,
             busy = busy,
-            canSave = canPreview && !busy,
+            canSave = mayExport() && item.isAvailable != false && !busy,
+            canRetry = accessAllowed && canPreview,
             onBack = onCloseViewer,
-            onSave = { if (online && permitted() && !busy) confirm = true },
+            onSave = { if (mayExport() && !busy) confirm = true },
         ) {
             if (online && permitted() && !busy) retryPreview++
         }
         cardColor != null && item.isImage -> {
-            val preview = bitmap?.takeIf { canPreview }
-            if (preview != null) {
+            if (bitmap != null || (previewState.loading && imageCache != null)) {
                 MessageImage(
-                    bitmap = preview,
+                    bitmap = bitmap,
                     fileName = item.fileName,
                     preferredWidth = imagePreviewWidth,
-                    onOpen = { if (online && permitted()) onOpenImage() },
+                    onOpen = { if (canPreview && (imageCache != null || (online && permitted()))) onOpenImage() },
                     onLongClick = onMessageLongClick,
                     metadata = imageMetadata,
                 )
@@ -260,15 +327,15 @@ private fun AttachmentRow(
                 Column(horizontalAlignment = Alignment.End) {
                     val status = when {
                         item.isAvailable == false -> stringResource(R.string.chat_attachment_unavailable)
+                        previewState.error != null -> previewState.error
                         !connected -> stringResource(R.string.chats_connection_offline)
-                        !accessAllowed -> stringResource(R.string.chat_attachment_unavailable)
-                        error != null -> error.orEmpty()
+                        !accessAllowed || !canPreview -> stringResource(R.string.chat_attachment_unavailable)
                         else -> stringResource(R.string.chat_image_loading)
                     }
                     Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
                         Text(status, style = MaterialTheme.typography.bodySmall)
-                        if (busy && canPreview) LinearProgressIndicator(Modifier.width(96.dp))
-                        if (canPreview && !busy && error != null) {
+                        if (previewState.loading && canPreview) LinearProgressIndicator(Modifier.width(96.dp))
+                        if (accessAllowed && canPreview && !busy && previewState.error != null) {
                             FlowRow {
                                 TextButton(onClick = { if (online && permitted()) retryPreview++ }) {
                                     Text(stringResource(R.string.chat_image_retry))
@@ -302,31 +369,28 @@ private fun AttachmentRow(
                 val maxHeight = if (viewer) 420.dp else 200.dp
                 Image(it.asImageBitmap(), contentDescription = item.fileName,
                     modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight)
-                        .then(if (viewer) Modifier else Modifier.clickable { if (online && permitted()) onOpenImage() }),
+                        .then(if (viewer) Modifier else Modifier.clickable { if (canPreview) onOpenImage() }),
                     contentScale = ContentScale.Fit)
             }
             if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (item.isAvailable == false) Text("Attachment unavailable") else {
                 Row {
-                    if (item.isImage && !viewer) TextButton(enabled = canPreview && !busy, onClick = {
-                        if (bitmap == null) retryPreview++ else if (permitted()) onOpenImage()
+                    if (item.isImage && !viewer) TextButton(enabled = canPreview && !busy && (connected || bitmap != null), onClick = {
+                        if (bitmap == null) retryPreview++ else if (canPreview) onOpenImage()
                     }) { Text(if (bitmap == null) "Retry preview" else "Open image") }
-                    if (viewer && bitmap == null && error != null) TextButton(enabled = canPreview && !busy, onClick = { retryPreview++ }) { Text("Retry") }
+                    if (viewer && bitmap == null && previewState.error != null) TextButton(enabled = accessAllowed && canPreview && !busy, onClick = { retryPreview++ }) { Text("Retry") }
                     TextButton(enabled = connected && !busy, onClick = { if (permitted()) confirm = true }) { Text("Save file") }
                 }
             }
-            error?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            (previewState.error ?: error)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
     LaunchedEffect(accessAllowed) {
-        if (!accessAllowed) {
-            bitmap = null
-            confirm = false
-        }
+        if (!accessAllowed) confirm = false
     }
     if (confirm && accessAllowed) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Export attachment?") },
         text = { Text("This saves a separate copy outside Sandesh. Chat deletion or logout cannot remove that copy.") },
-        confirmButton = { TextButton(onClick = { confirm = false; if (online && permitted()) save.launch(item.fileName.substringAfterLast('/').substringAfterLast('\\')) }) { Text("Choose destination") } },
+        confirmButton = { TextButton(onClick = { confirm = false; if (mayExport()) save.launch(item.fileName.substringAfterLast('/').substringAfterLast('\\')) }) { Text("Choose destination") } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } })
 }
 
@@ -367,6 +431,7 @@ private fun ChatImageViewerContent(
     saveNotice: String?,
     busy: Boolean,
     canSave: Boolean,
+    canRetry: Boolean,
     onBack: () -> Unit,
     onSave: () -> Unit,
     onRetry: () -> Unit,
@@ -420,7 +485,7 @@ private fun ChatImageViewerContent(
                 } else {
                     Text(previewError, color = Color.White, style = MaterialTheme.typography.bodyMedium)
                     TextButton(
-                        enabled = !busy,
+                        enabled = canRetry && !busy,
                         onClick = onRetry,
                         colors = ButtonDefaults.textButtonColors(contentColor = ChatsDarkAccent),
                     ) { Text(stringResource(R.string.chat_image_retry)) }
@@ -489,7 +554,7 @@ private enum class MessageImageSlot { Preview, Overlay, Footer }
 
 @Composable
 private fun MessageImage(
-    bitmap: Bitmap,
+    bitmap: Bitmap?,
     fileName: String,
     preferredWidth: Dp,
     onOpen: () -> Unit,
@@ -501,7 +566,8 @@ private fun MessageImage(
     SubcomposeLayout { constraints ->
         val imageWidth = minOf(constraints.maxWidth, preferredWidth.roundToPx())
         // Match the reference's portrait frame and leave room for landscape images and panoramas.
-        val frameRatio = (bitmap.width.toFloat() / bitmap.height).coerceIn(5f / 7f, 2f)
+        // Reserve the common portrait crop while the encrypted preview is being read.
+        val frameRatio = bitmap?.let { (it.width.toFloat() / it.height).coerceIn(5f / 7f, 2f) } ?: (5f / 7f)
         // In shallow windows, shorten the crop while keeping the pane-based width.
         val windowBudget = if (windowHeight > 0) (windowHeight * 0.60f).roundToInt() else Constraints.Infinity
         val frameHeight = minOf((imageWidth / frameRatio).roundToInt(), constraints.maxHeight, windowBudget)
@@ -520,8 +586,10 @@ private fun MessageImage(
             minOf(frameHeight, constraints.maxHeight - footer.height)
         } else frameHeight
         val image = subcompose(MessageImageSlot.Preview) {
-            Image(
-                bitmap.asImageBitmap(),
+            if (bitmap == null) {
+                Box(Modifier.clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.surfaceVariant))
+            } else Image(
+                remember(bitmap) { bitmap.asImageBitmap() },
                 contentDescription = fileName,
                 modifier = Modifier.clip(RoundedCornerShape(10.dp))
                     .combinedClickable(

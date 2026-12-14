@@ -1,6 +1,9 @@
-// Stores encrypted, session-scoped conversation and message snapshots for offline use.
+// Stores encrypted chat history and image renditions for the current authorized session.
 package com.example.sandesh.data.messages
 
+import com.example.sandesh.data.attachments.ImagePreviewKey
+import com.example.sandesh.data.attachments.ImagePreviewRendition
+import com.example.sandesh.data.attachments.ImagePreviewMetrics
 import com.example.sandesh.model.Attachment
 import com.example.sandesh.model.SharedLocation
 
@@ -10,11 +13,13 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import com.example.sandesh.data.auth.SecureSessionStore.SessionRecord
+import com.example.sandesh.data.conversations.ConversationClient.PAGE_SIZE
 import com.example.sandesh.model.ChatMessage
 import com.example.sandesh.model.ConversationSummary
 import com.example.sandesh.model.ReplyPreview
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,11 +34,26 @@ import javax.crypto.spec.GCMParameterSpec
 private const val CacheAlias = "com.example.sandesh.offline.history.v1"
 private const val CacheVersion: Byte = 1
 private const val MaxPages = 10
+private const val ConversationsRecord = "conversations"
 private const val MaxMessages = 300
 private const val MaxRecordBytes = 8 * 1024 * 1024
 private const val MaxCacheBytes = 64L * 1024 * 1024
 private const val MaxHistories = 100
+internal const val MaxImagePreviewBytes = 18 * 1024 * 1024
+private const val MaxPreviewDiskBytes = 64L * 1024 * 1024
+private const val MaxPreviewDiskEntries = 96
+internal const val MaxImageThumbnailBytes = 5 * 1024 * 1024
+private const val MaxThumbnailDiskBytes = 16L * 1024 * 1024
+private const val MaxThumbnailDiskEntries = 256
 private val diskLock = Any()
+
+internal data class MessageHistoryCacheRevision(val sensitiveRevision: Long, val cacheRevision: Long)
+
+internal enum class ImagePreviewWriteOutcome { Committed, MembershipUnavailable, Rejected, Failed }
+
+internal val MessageHistoryResult.rejectsCachedHistory: Boolean
+    get() = this is MessageHistoryResult.InvalidRequest ||
+        (this is MessageHistoryResult.Failure && !allowCached)
 
 /** Encrypted, bounded snapshots of normal chats already fetched from the server. */
 internal class OfflineChatCache(context: Context, storageName: String = "sandesh-offline-v1") {
@@ -96,38 +116,43 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         synchronized(diskLock) { purgeIfRequired() }
     }
 
-    suspend fun readConversations(ticket: Ticket, page: Int): List<ConversationSummary>? = access(ticket) { dir ->
-        if (page !in 1..MaxPages) return@access null
-        readArray(dir, ticket, "page-$page")?.let(::decodeConversations)
-    }
+    suspend fun readConversations(ticket: Ticket, page: Int): List<ConversationSummary>? =
+        readDashboardConversations(ticket)?.getOrNull(page - 1)
 
-    suspend fun saveConversations(ticket: Ticket, page: Int, conversations: List<ConversationSummary>) {
+    suspend fun readDashboardConversations(ticket: Ticket): List<List<ConversationSummary>>? =
+        access(ticket) { dir -> readConversationPages(dir, ticket) }
+
+    suspend fun saveConversations(
+        ticket: Ticket, pages: List<List<ConversationSummary>>, isLatest: () -> Boolean,
+    ) {
+        val context = kotlin.coroutines.coroutineContext
+        val canCommit = { context.isActive && isLatest() && isCurrent(ticket) }
         access(ticket) { dir ->
-            if (page !in 1..MaxPages || conversations.any { it.isLocked || it.isArchived }) return@access null
-            val name = "page-$page"
-            val previousPage = readArray(dir, ticket, name)
-            val previous = previousPage?.let(::decodeConversations).orEmpty()
-            val retained = conversations.map { it.conversationId }.toSet()
-            // A removed row may have become locked/deleted/archived. Discard its old history.
-            previous.filter { it.conversationId !in retained }.forEach {
-                atomic(dir, "history-${it.conversationId}").delete()
-            }
-            // The server's short page ends the normal-chat list. Later cached pages
-            // are no longer authoritative and may contain conversations now hidden.
-            if (conversations.size < 30) {
-                for (laterPage in (page + 1)..MaxPages) {
-                    readArray(dir, ticket, "page-$laterPage")?.let(::decodeConversations).orEmpty()
-                        .filter { it.conversationId !in retained }.forEach {
-                            atomic(dir, "history-${it.conversationId}").delete()
-                        }
-                    atomic(dir, "page-$laterPage").delete()
+            val prefix = pages.take(MaxPages)
+            if (!canCommit() || !validConversationPages(prefix)) return@access null
+            val serialized = encodeConversationPages(prefix)
+            if (read(dir, ticket, ConversationsRecord) != serialized &&
+                !write(dir, ticket, ConversationsRecord, serialized, canCommit)
+            ) return@access null
+            if (!canCommit()) return@access null
+            deleteLegacyConversationPages(dir)
+            // A complete Normal list can retire missing histories. A bounded prefix cannot.
+            if (pages.size <= MaxPages && prefix.last().size < PAGE_SIZE) {
+                val present = prefix.flatten().mapTo(mutableSetOf()) { it.conversationId }
+                dir.listFiles().orEmpty().forEach { file ->
+                    if (!file.name.startsWith("history-") || !file.name.endsWith(".cache")) return@forEach
+                    val id = file.name.removePrefix("history-").removeSuffix(".cache").toIntOrNull()
+                    if (id != null && id !in present && canCommit()) atomic(dir, "history-$id").delete()
+                }
+                val images = File(dir, "images")
+                imageFiles(images).forEach { file ->
+                    val id = file.name.removePrefix("image-").substringBefore('-').toIntOrNull()
+                    if (id != null && id !in present && canCommit()) {
+                        atomic(images, file.name.removeSuffix(".cache")).delete()
+                    }
                 }
             }
-            val values = JSONArray()
-            conversations.forEach { values.put(encodeConversation(it)) }
-            val serialized = values.toString()
-            // Finish pruning before deciding whether the committed page already matches.
-            if (previousPage?.toString() != serialized) write(dir, ticket, name, serialized)
+            pruneHistories(dir)
             Unit
         }
     }
@@ -138,9 +163,16 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             ?.let { decodeMessages(it, conversationId, ticket.session.userId) }
     }
 
-    suspend fun saveHistory(ticket: Ticket, conversationId: Int, page: Int, messages: List<ChatMessage>) {
+    suspend fun saveHistory(
+        ticket: Ticket, conversationId: Int, page: Int, messages: List<ChatMessage>,
+        isLatest: () -> Boolean = { true },
+    ) {
+        val context = kotlin.coroutines.coroutineContext
+        val canCommit = { context.isActive && isLatest() }
         access(ticket) { dir ->
-            if (page !in 1..MaxPages || !knownNormalConversation(dir, ticket, conversationId)) return@access null
+            if (!canCommit() || page !in 1..MaxPages || !knownNormalConversation(dir, ticket, conversationId)) {
+                return@access null
+            }
             if (messages.any { it.conversationId != conversationId || !belongsTo(it, ticket.session.userId) }) return@access null
             val name = "history-$conversationId"
             // A successful first page is authoritative. Do not retain deleted/cleared older content.
@@ -152,14 +184,130 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             val values = JSONArray()
             combined.forEach { values.put(encodeMessage(it)) }
             val snapshot = JSONObject().put("page", maxOf(old?.optInt("page") ?: 0, page)).put("messages", values)
-            write(dir, ticket, name, snapshot.toString())
-            pruneHistories(dir)
+            if (write(dir, ticket, name, snapshot.toString(), canCommit)) {
+                pruneHistories(dir)
+                // Reconcile only messages the server returned; absence from a page proves nothing.
+                val rows = messages.associateBy { it.id }
+                val acceptedNames = mutableMapOf<Int, Set<String>>()
+                val images = File(dir, "images")
+                imageFiles(images).forEach { file ->
+                    val nameParts = file.name.removePrefix("image-").split('-', limit = 3)
+                    if (nameParts.firstOrNull()?.toIntOrNull() != conversationId) return@forEach
+                    val row = rows[nameParts.getOrNull(1)?.toIntOrNull()] ?: return@forEach
+                    if (!canCommit()) return@forEach
+                    val accepted = acceptedNames.getOrPut(row.id) {
+                        if (row.isDeletedForEveryone) emptySet() else row.attachments.asSequence()
+                            .filter { it.isImage && it.isAvailable != false }
+                            .map { imageName(ImagePreviewKey(conversationId, row.id, it), ImagePreviewRendition.Full) }
+                            .toSet()
+                    }
+                    val name = file.name.removeSuffix(".cache")
+                    if (name.removeSuffix("-inline") !in accepted) atomic(images, name).delete()
+                }
+            }
             Unit
         }
     }
 
-    suspend fun removeHistory(ticket: Ticket, conversationId: Int) {
-        access(ticket) { dir -> atomic(dir, "history-$conversationId").delete(); Unit }
+    suspend fun readImagePreview(
+        ticket: Ticket, key: ImagePreviewKey, rendition: ImagePreviewRendition,
+    ): ByteArray? = access(ticket) { dir ->
+        val images = File(dir, "images")
+        val name = imageName(key, rendition)
+        val base = atomic(images, name).baseFile
+        // Skip decrypting the Normal membership snapshot on a definite image miss. AtomicFile can recover a backup.
+        if (!base.isFile && !File(images, "${base.name}.bak").isFile) return@access null
+        if (!knownNormalConversation(dir, ticket, key.conversationId)) return@access null
+        readBytes(images, ticket, name, imageRecordLimit(rendition))?.also {
+            base.setLastModified(System.currentTimeMillis())
+        }
+    }
+
+    // Check disk membership before encoding so a deferred RAM entry can recover without recompressing.
+    suspend fun hasImagePreviewMembership(ticket: Ticket, conversationId: Int): Boolean =
+        access(ticket) { dir -> knownNormalConversation(dir, ticket, conversationId) } == true
+
+    suspend fun saveImagePreview(
+        ticket: Ticket, key: ImagePreviewKey, rendition: ImagePreviewRendition, bytes: ByteArray, isLatest: () -> Boolean,
+    ): ImagePreviewWriteOutcome {
+        val context = kotlin.coroutines.coroutineContext
+        fun canCommit() = context.isActive && isLatest() && isCurrent(ticket)
+        val outcome = access(ticket) { dir ->
+            if (!canCommit()) return@access ImagePreviewWriteOutcome.Rejected
+            if (!knownNormalConversation(dir, ticket, key.conversationId)) {
+                return@access ImagePreviewWriteOutcome.MembershipUnavailable
+            }
+            val images = File(dir, "images")
+            if (!images.isDirectory && !images.mkdir()) return@access ImagePreviewWriteOutcome.Failed
+            if (!writeBytes(images, ticket, imageName(key, rendition), bytes, imageRecordLimit(rendition), ::canCommit)) {
+                return@access if (canCommit()) ImagePreviewWriteOutcome.Failed else ImagePreviewWriteOutcome.Rejected
+            }
+            pruneImagePreviews(images, rendition)
+            ImagePreviewWriteOutcome.Committed
+        }
+        return outcome ?: if (canCommit()) ImagePreviewWriteOutcome.Failed else ImagePreviewWriteOutcome.Rejected
+    }
+
+    suspend fun removeImagePreview(
+        ticket: Ticket, key: ImagePreviewKey, rendition: ImagePreviewRendition? = null,
+    ): Boolean = access(ticket) { dir ->
+        val images = File(dir, "images")
+        val names = if (rendition == null) ImagePreviewRendition.entries.map { imageName(key, it) }
+            else listOf(imageName(key, rendition))
+        names.forEach { atomic(images, it).delete() }
+        images.listFiles().orEmpty().none { file -> names.any { file.name.startsWith("$it.cache") } }
+    } == true
+
+    suspend fun removeMessageImages(ticket: Ticket, conversationId: Int, messageId: Int? = null): Boolean =
+        access(ticket) { dir -> deleteImagePreviews(File(dir, "images"), conversationId, messageId) } == true
+
+    // Keep the Full name unchanged so earlier encrypted previews remain valid for local migration.
+    private fun imageName(key: ImagePreviewKey, rendition: ImagePreviewRendition): String =
+        "image-${key.conversationId}-${key.messageId}-" +
+            sha256("${key.attachmentId}\u0000${key.fileSize}\u0000${key.contentType}\u0000${key.fileName}") +
+            if (rendition == ImagePreviewRendition.Inline) "-inline" else ""
+
+    private fun imageRecordLimit(rendition: ImagePreviewRendition): Int =
+        (if (rendition == ImagePreviewRendition.Inline) MaxImageThumbnailBytes else MaxImagePreviewBytes) + 29
+
+    private fun deleteImagePreviews(images: File, conversationId: Int, messageId: Int?): Boolean {
+        val prefix = if (messageId == null) "image-$conversationId-" else "image-$conversationId-$messageId-"
+        // AtomicFile can leave a base, a backup or a pending file after interrupted writes.
+        val matching = images.listFiles().orEmpty().filter { it.name.startsWith(prefix) }
+        matching.map { it.name.substringBefore(".cache") }.distinct().forEach { atomic(images, it).delete() }
+        return matching.none(File::exists)
+    }
+
+    private fun imageFiles(images: File): List<File> =
+        images.listFiles().orEmpty().filter { it.name.startsWith("image-") && it.name.endsWith(".cache") }
+
+    private fun pruneImagePreviews(images: File, rendition: ImagePreviewRendition) {
+        val inline = rendition == ImagePreviewRendition.Inline
+        val byteLimit = if (inline) MaxThumbnailDiskBytes else MaxPreviewDiskBytes
+        val entryLimit = if (inline) MaxThumbnailDiskEntries else MaxPreviewDiskEntries
+        val files = imageFiles(images).filter { it.name.endsWith("-inline.cache") == inline }.sortedBy { it.lastModified() }
+        var total = files.sumOf { it.length() }
+        var count = files.size
+        for (file in files) {
+            if (count <= entryLimit && total <= byteLimit) break
+            val bytes = file.length()
+            atomic(images, file.name.removeSuffix(".cache")).delete()
+            ImagePreviewMetrics.increment(
+                if (inline) ImagePreviewMetrics.Counter.ThumbnailDiskEvictions else ImagePreviewMetrics.Counter.FullDiskEvictions,
+            )
+            total -= bytes
+            count--
+        }
+    }
+
+    suspend fun removeHistory(ticket: Ticket, conversationId: Int, isLatest: () -> Boolean) {
+        val context = kotlin.coroutines.coroutineContext
+        access(ticket) { dir ->
+            if (context.isActive && isLatest() && isCurrent(ticket)) {
+                atomic(dir, "history-$conversationId").delete()
+                deleteImagePreviews(File(dir, "images"), conversationId, null)
+            }
+        }
     }
 
     suspend fun updateEditedMessage(ticket: Ticket, edited: ChatMessage) {
@@ -240,7 +388,10 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
                 // No other session's snapshots may be reused.
                 root.listFiles()?.filter { it != dir }?.forEach { it.deleteRecursively() }
                 val result = block(dir)
-                result.takeIf { isCurrent(ticket) }
+                if (isCurrent(ticket)) result else {
+                    (result as? ByteArray)?.fill(0)
+                    null
+                }
             } catch (_: Exception) {
                 // Storage failure must not break online messaging or expose plaintext.
                 null
@@ -285,10 +436,14 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
     private fun aad(ticket: Ticket, name: String) = "sandesh-offline-v1:${ticket.namespace}:$name".toByteArray(Charsets.UTF_8)
 
     private fun read(dir: File, ticket: Ticket, name: String): String? {
-        val file = atomic(dir, name)
+        val plain = readBytes(dir, ticket, name, MaxRecordBytes) ?: return null
+        return try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+    }
+
+    private fun readBytes(dir: File, ticket: Ticket, name: String, sizeLimit: Int): ByteArray? {
         return try {
-            val raw = file.openRead().use { input ->
-                if (input.channel.size() !in 29L..MaxRecordBytes.toLong()) return null
+            val raw = atomic(dir, name).openRead().use { input ->
+                if (input.channel.size() !in 29L..sizeLimit.toLong()) return null
                 input.readBytes()
             }
             if (raw[0] != CacheVersion) return null
@@ -296,41 +451,117 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, raw.copyOfRange(1, 13)))
             cipher.updateAAD(aad(ticket, name))
-            val plain = cipher.doFinal(raw, 13, raw.size - 13)
-            try { String(plain, Charsets.UTF_8) } finally { plain.fill(0) }
+            cipher.doFinal(raw, 13, raw.size - 13)
         } catch (_: Exception) { null }
     }
 
-    private fun write(dir: File, ticket: Ticket, name: String, value: String) {
-        if (!isCurrent(ticket)) return
+    private fun write(
+        dir: File, ticket: Ticket, name: String, value: String, canCommit: () -> Boolean = { true },
+    ): Boolean {
         val plain = value.toByteArray(Charsets.UTF_8)
+        return try { writeBytes(dir, ticket, name, plain, MaxRecordBytes, canCommit) } finally { plain.fill(0) }
+    }
+
+    private fun writeBytes(
+        dir: File, ticket: Ticket, name: String, plain: ByteArray, sizeLimit: Int, canCommit: () -> Boolean,
+    ): Boolean {
+        if (!isCurrent(ticket) || !canCommit() || plain.size > sizeLimit - 29) return false
+        val key = encryptionKey(true) ?: return false
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        if (cipher.iv.size != 12) return false
+        cipher.updateAAD(aad(ticket, name))
+        val raw = byteArrayOf(CacheVersion) + cipher.iv + cipher.doFinal(plain)
+        val file = atomic(dir, name)
+        val stream = file.startWrite()
         try {
-            if (plain.size > MaxRecordBytes - 29) return
-            val key = encryptionKey(true) ?: return
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, key)
-            if (cipher.iv.size != 12) return
-            cipher.updateAAD(aad(ticket, name))
-            val raw = byteArrayOf(CacheVersion) + cipher.iv + cipher.doFinal(plain)
-            val file = atomic(dir, name)
-            val stream = file.startWrite()
-            try {
-                stream.write(raw)
-                file.finishWrite(stream)
-            } catch (failure: Exception) {
+            stream.write(raw)
+            if (!isCurrent(ticket) || !canCommit()) {
                 file.failWrite(stream)
-                throw failure
+                return false
             }
-        } finally { plain.fill(0) }
+            file.finishWrite(stream)
+            return true
+        } catch (failure: Exception) {
+            file.failWrite(stream)
+            throw failure
+        }
     }
 
     private fun readArray(dir: File, ticket: Ticket, name: String) = read(dir, ticket, name)?.let(::JSONArray)
     private fun readObject(dir: File, ticket: Ticket, name: String) = read(dir, ticket, name)?.let(::JSONObject)
 
-    private fun knownNormalConversation(dir: File, ticket: Ticket, id: Int): Boolean =
-        id > 0 && (1..MaxPages).any { page ->
-            readArray(dir, ticket, "page-$page")?.let(::decodeConversations)?.any { it.conversationId == id } == true
+    private fun readConversationPages(dir: File, ticket: Ticket): List<List<ConversationSummary>>? {
+        val stored = readObject(dir, ticket, ConversationsRecord)
+        if (stored != null) {
+            val rows = stored.getJSONObject("rows")
+            val order = stored.getJSONArray("pages")
+            if (order.length() !in 1..MaxPages) return null
+            val pages = List(order.length()) { page ->
+                val ids = order.getJSONArray(page)
+                if (ids.length() > PAGE_SIZE) return null
+                List(ids.length()) { index ->
+                    val id = ids.getInt(index)
+                    decodeConversation(rows.getJSONObject(id.toString())).also {
+                        if (it.conversationId != id) return null
+                    }
+                }
+            }
+            return pages.takeIf { validConversationPages(it) && rows.length() == it.sumOf { page -> page.size } }
         }
+        if (atomic(dir, ConversationsRecord).baseFile.exists()) return null
+
+        // Old pages were written independently. Import only their contiguous, unambiguous prefix.
+        val seen = mutableSetOf<Int>()
+        val legacy = mutableListOf<List<ConversationSummary>>()
+        for (page in 1..MaxPages) {
+            val rows = try {
+                readArray(dir, ticket, "page-$page")?.let { values ->
+                    if (values.length() > PAGE_SIZE) return@let null
+                    List(values.length()) { decodeConversation(values.getJSONObject(it)) }
+                }
+            } catch (_: org.json.JSONException) { null } ?: break
+            if (!rows.all { validNormalConversation(it) && seen.add(it.conversationId) }) break
+            legacy.add(rows)
+            if (rows.size < PAGE_SIZE) break
+        }
+        if (legacy.isEmpty()) return null
+        if (write(dir, ticket, ConversationsRecord, encodeConversationPages(legacy))) {
+            deleteLegacyConversationPages(dir)
+            pruneHistories(dir)
+        }
+        return legacy
+    }
+
+    private fun validConversationPages(pages: List<List<ConversationSummary>>): Boolean {
+        if (pages.isEmpty() || pages.last().size > PAGE_SIZE || pages.dropLast(1).any { it.size != PAGE_SIZE }) return false
+        val seen = mutableSetOf<Int>()
+        return pages.all { page -> page.all { validNormalConversation(it) && seen.add(it.conversationId) } }
+    }
+
+    private fun validNormalConversation(row: ConversationSummary): Boolean =
+        row.conversationId > 0 && row.otherUserId.isNotBlank() && !row.isLocked && !row.isArchived
+
+    private fun encodeConversationPages(pages: List<List<ConversationSummary>>): String {
+        val rows = JSONObject()
+        val order = JSONArray()
+        for (page in pages) {
+            val ids = JSONArray()
+            for (row in page) {
+                rows.put(row.conversationId.toString(), encodeConversation(row))
+                ids.put(row.conversationId)
+            }
+            order.put(ids)
+        }
+        return JSONObject().put("rows", rows).put("pages", order).toString()
+    }
+
+    private fun deleteLegacyConversationPages(dir: File) {
+        for (page in 1..MaxPages) atomic(dir, "page-$page").delete()
+    }
+
+    private fun knownNormalConversation(dir: File, ticket: Ticket, id: Int): Boolean =
+        id > 0 && readConversationPages(dir, ticket)?.any { page -> page.any { it.conversationId == id } } == true
 
     private fun pruneHistories(dir: File) {
         val histories = dir.listFiles()?.filter { it.name.startsWith("history-") && it.name.endsWith(".cache") }
@@ -355,11 +586,9 @@ internal class OfflineChatCache(context: Context, storageName: String = "sandesh
         .put("lastAt", c.lastMessageAt ?: JSONObject.NULL).put("lastSender", c.lastMessageSenderId ?: JSONObject.NULL)
         .put("unread", c.unreadCount)
 
-    private fun decodeConversations(array: JSONArray): List<ConversationSummary> = (0 until array.length()).map { index ->
-        val c = array.getJSONObject(index)
+    private fun decodeConversation(c: JSONObject) =
         ConversationSummary(c.getInt("id"), c.getString("user"), c.getString("name"), c.stringOrNull("mobile"),
             c.stringOrNull("last"), c.stringOrNull("lastAt"), c.stringOrNull("lastSender"), c.getInt("unread"), false, false)
-    }.filter { it.conversationId > 0 && it.otherUserId.isNotBlank() }.take(30)
 
     private fun encodeMessage(m: ChatMessage) = JSONObject()
         .put("id", m.id).put("conversation", m.conversationId).put("sender", m.senderId).put("name", m.senderName)

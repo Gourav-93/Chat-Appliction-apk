@@ -124,17 +124,25 @@ internal data class ChatsRefreshStamp(val dashboardKey: Int, val liveRevision: L
 internal data class ChatsPage(
     val conversations: List<ConversationSummary>,
     val hasNext: Boolean,
-    val fromCache: Boolean,
+    val allRowsAccepted: Boolean,
 )
 
 internal data class ChatsLoadError(val message: String, val retry: ChatsLoad, val temporary: Boolean = false)
 
-internal class ChatsSnapshot {
-    val pages = mutableStateOf(emptyList<ChatsPage>())
+private fun List<List<ConversationSummary>>.asSavedPages() =
+    map { rows -> ChatsPage(rows, rows.size == ConversationClient.PAGE_SIZE, true) }
+
+internal class ChatsSnapshot(
+    initialPages: List<List<ConversationSummary>>? = null,
+    initialCacheRevision: Long? = null,
+) {
+    val pages = mutableStateOf(initialPages.orEmpty().asSavedPages())
+    var savedReadComplete = initialCacheRevision != null
     val stale = mutableStateOf(false)
     val appendPaused = mutableStateOf(false)
     val failure = mutableStateOf<ChatsLoadError?>(null)
     var appliedRefresh: ChatsRefreshStamp? = null
+    var cachedRevision by mutableStateOf(initialCacheRevision.takeIf { initialPages != null })
     var invalidation by mutableIntStateOf(0)
         private set
 
@@ -144,6 +152,7 @@ internal class ChatsSnapshot {
         appendPaused.value = false
         failure.value = null
         appliedRefresh = null
+        cachedRevision = null
     }
 
     fun invalidate() {
@@ -213,6 +222,8 @@ internal fun rememberChatsDashboardState(
     session: SessionRecord,
     sensitiveRevision: Long,
     privacy: PrivacyUiState,
+    initialNormalPages: List<List<ConversationSummary>>? = null,
+    initialCacheRevision: Long? = null,
 ): ChatsDashboardState {
     val publicSection = rememberSaveable(session.userId) { mutableStateOf(ConversationSection.Normal) }
     val publicAccess = privacy.grant == null
@@ -222,7 +233,7 @@ internal fun rememberChatsDashboardState(
     // Keep both public lists across section navigation, and recreate them at privacy boundaries.
     val normal = rememberChatsSectionState(
         session, ConversationSection.Normal, sensitiveRevision, publicAccess, lockChanging, retainNormalSearch,
-    )
+    ) { ChatsSnapshot(initialNormalPages, initialCacheRevision) }
     val archived = rememberChatsSectionState(
         session, ConversationSection.Archived, sensitiveRevision, publicAccess, lockChanging, retainSearch = true,
     )
@@ -240,8 +251,11 @@ private fun rememberChatsSectionState(
     publicAccess: Boolean,
     lockChanging: Boolean,
     retainSearch: Boolean,
+    createSnapshot: () -> ChatsSnapshot = { ChatsSnapshot() },
 ): ChatsPublicSectionState {
-    val snapshot = remember(session, section, sensitiveRevision, publicAccess, lockChanging) { ChatsSnapshot() }
+    val snapshot = remember(session, section, sensitiveRevision, publicAccess, lockChanging) {
+        if (publicAccess && !lockChanging) createSnapshot() else ChatsSnapshot()
+    }
     // Save only public scroll and depth. Rows and search remain in memory under the current session.
     val loadedDepth = key(session.userId, section, sensitiveRevision, publicAccess) {
         rememberSaveable { mutableIntStateOf(1) }
@@ -278,9 +292,11 @@ internal fun ChatListScreen(
     refreshKey: Int = 0,
     liveRevision: Long = 0L,
     sensitiveRevision: Long = 0L,
-    loadConversations: suspend (SessionRecord, Int, ConversationSection) -> ConversationResult = { session, page, section ->
-        ConversationClient.getConversations(session, page, section)
-    },
+    loadConversations: suspend (SessionRecord, Int, ConversationSection) -> ConversationResult =
+        ConversationClient::getConversations,
+    readSavedConversations: suspend (SessionRecord, Long, Long) -> List<List<ConversationSummary>>? = { _, _, _ -> null },
+    savedConversationsRevision: () -> Long = { 0L },
+    saveConversations: suspend (SessionRecord, Long, Long, List<List<ConversationSummary>>) -> Unit = { _, _, _, _ -> },
     performAction: suspend (SessionRecord, Int, ConversationAction) -> ConversationActionResult,
     highlightedConversationId: Int? = null,
     signalRState: SessionSignalRConnectionState = SessionSignalRConnectionState.Disconnected,
@@ -371,6 +387,9 @@ internal fun ChatListScreen(
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val latestLoader by rememberUpdatedState(loadConversations)
+    val latestSavedReader by rememberUpdatedState(readSavedConversations)
+    val latestSavedRevision by rememberUpdatedState(savedConversationsRevision)
+    val latestCacheWriter by rememberUpdatedState(saveConversations)
     val unauthorized by rememberUpdatedState(onUnauthorized)
     val requestLock = remember { Mutex() }
 
@@ -383,23 +402,37 @@ internal fun ChatListScreen(
     val stamp = ChatsRefreshStamp(refreshKey, liveRevision, connected)
     val latestStamp = rememberUpdatedState(stamp)
     val initialStamp = remember(actions) { stamp }
-    val mixedSourceMessage by rememberUpdatedState(stringResource(R.string.chats_mixed_page_source))
 
     fun hasAppliedRefresh(stamp: ChatsRefreshStamp): Boolean {
         val applied = snapshot.appliedRefresh ?: return false
         if (pages.isEmpty() || staleSnapshot) return false
-        if (applied == stamp) return !stamp.connected || pages.none { it.fromCache }
+        if (applied == stamp) return true
         // SignalR publishes its connection revision before Connected. A live snapshot that
         // already covers that revision does not need another fetch for the state change alone.
         return !applied.connected && stamp.connected &&
             applied.dashboardKey == stamp.dashboardKey && applied.liveRevision == stamp.liveRevision &&
-            failure == null && !appendPaused && pages.none { it.fromCache }
+            failure == null && !appendPaused
     }
 
     var activeLoad by remember(actions) {
         mutableStateOf<ChatsLoad?>(ChatsLoad.Refresh.takeUnless { hasAppliedRefresh(stamp) })
     }
     var loadQueued by remember(actions) { mutableStateOf(value = false) }
+    var checkingSavedRows by remember(actions) {
+        mutableStateOf(section == ConversationSection.Normal && pages.isEmpty() && !snapshot.savedReadComplete)
+    }
+
+    fun ownsSavedRows() = snapshot.cachedRevision?.let { it == latestSavedRevision() } ?: true
+
+    fun discardRevokedSavedRows() {
+        if (!ownsSavedRows()) {
+            pages = emptyList()
+            snapshot.cachedRevision = null
+            snapshot.appliedRefresh = null
+        }
+    }
+
+    LaunchedEffect(snapshot, latestSavedRevision()) { discardRevokedSavedRows() }
 
     fun clearSnapshot() {
         snapshot.clear()
@@ -453,13 +486,17 @@ internal fun ChatListScreen(
 
         suspend fun load(action: ChatsLoad, requestStamp: ChatsRefreshStamp): Boolean {
             val refreshing = action == ChatsLoad.Refresh
+            val normal = section == ConversationSection.Normal
+            val cacheRevision = latestSavedRevision()
+            fun matchesRequest(stamp: ChatsRefreshStamp?) =
+                stamp?.dashboardKey == requestStamp.dashboardKey && stamp.liveRevision == requestStamp.liveRevision
+            // Let the queued refresh rebuild an older live prefix. Retry can still append to the same revision.
+            if (normal && !refreshing && !matchesRequest(snapshot.appliedRefresh)) return true
             val firstPage = if (refreshing) 1 else pages.size + 1
             val lastPage = if (refreshing) maxOf(loadedDepth.intValue, pages.size)
             else firstPage + ChatsDuplicatePageSkips
             val updated = if (refreshing) mutableListOf() else pages.toMutableList()
-            // Keep a restored deep scroll state detached until its full snapshot is available.
-            val canPublishCachedPrefix = refreshing && pages.isEmpty() && section == ConversationSection.Normal &&
-                listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+
             val seen = updated.asSequence().flatMap { (rows) -> rows.asSequence() }
                 .mapTo(mutableSetOf()) { (id) -> id }
             var pauseAppend = false
@@ -498,11 +535,12 @@ internal fun ChatListScreen(
                                 pages = updated.toList()
                                 loadedDepth.intValue = maxOf(loadedDepth.intValue, pages.size)
                             } else {
-                                val recoverable = section == ConversationSection.Normal &&
+                                val recoverable = normal &&
                                     (response.allowCached || response.message == ChatsRateLimited)
-                                if (pages.isEmpty() || !recoverable) {
-                                    pages = updated.toList()
+                                if (!recoverable) {
+                                    pages = if (normal) emptyList() else updated.toList()
                                     staleSnapshot = false
+                                    snapshot.cachedRevision = null
                                     snapshot.appliedRefresh = null
                                 }
                             }
@@ -513,40 +551,30 @@ internal fun ChatListScreen(
                     }
 
                     is ConversationResult.Success -> {
-                        if (response.fromCache && section != ConversationSection.Normal) {
+                        if (normal && cacheRevision != latestSavedRevision()) {
                             clearSnapshot()
-                            failure = ChatsLoadError("Connect to load these chats.", ChatsLoad.Refresh)
+                            failure = ChatsLoadError(ChatsAccessChanged, ChatsLoad.Refresh)
                             return true
                         }
-                        val firstSource = updated.firstOrNull()?.fromCache
-                        if ((firstSource != null) && (firstSource != response.fromCache)) {
-                            // Offsets from an old disk snapshot do not line up with a live prefix.
-                            // Retry rebuilds from page one and includes the requested next page.
-                            if (!refreshing || pages.isEmpty()) pages = updated.toList()
-                            loadedDepth.intValue = maxOf(loadedDepth.intValue, page)
-                            staleSnapshot = staleSnapshot || response.fromCache
-                            failure = ChatsLoadError(mixedSourceMessage, ChatsLoad.Refresh)
+                        if (normal && !matchesRequest(latestStamp.value)) return true
+                        if (response.fromCache) {
+                            clearSnapshot()
+                            failure = ChatsLoadError("Connect to load these chats.", ChatsLoad.Refresh)
                             return true
                         }
 
                         val rows = response.conversations.filter {
                             section.accepts(it.isLocked, it.isArchived) && seen.add(it.conversationId)
                         }
-                        if (archivedSection && page == 1 && !response.fromCache &&
+                        if (archivedSection && page == 1 &&
                             requestStamp.liveRevision == latestStamp.value.liveRevision
                         ) {
                             // A live first page can confirm or disprove the settings flag.
                             dashboardState.archiveAvailability.applyFirstPage(requestStamp.liveRevision, rows.isNotEmpty())
                         }
                         val hasNext = response.conversations.size == ConversationClient.PAGE_SIZE
-                        updated.add(ChatsPage(rows, hasNext, response.fromCache))
+                        updated.add(ChatsPage(rows, hasNext, rows.size == response.conversations.size))
                         if (!hasNext || (!refreshing && rows.isNotEmpty())) break
-
-                        if (canPublishCachedPrefix && response.fromCache && page < lastPage && !latestSearch.open.value) {
-                            // Every visible page has passed its own fallback check. Leave the
-                            // saved depth and applied stamp alone until the whole refresh commits.
-                            pages = updated.toList()
-                        }
 
                         if (!refreshing && (page == lastPage)) {
                             // A full duplicate page can precede unseen chats after an order change.
@@ -569,14 +597,34 @@ internal fun ChatListScreen(
                 }
             } else appendPaused = pauseAppend
             pages = updated.toList()
+            snapshot.cachedRevision = null
             loadedDepth.intValue = pages.size.coerceAtLeast(1)
-            // Record the revision only after the complete snapshot has passed the ownership checks.
+            // Record the revision only after the complete live snapshot has passed the ownership checks.
             if (refreshing) snapshot.appliedRefresh = requestStamp
+            if (normal && matchesRequest(latestStamp.value) && updated.all { it.allRowsAccepted }) {
+                latestCacheWriter(session, sensitiveRevision, requestStamp.liveRevision, updated.map { it.conversations })
+            }
             return true
         }
 
         try {
             if (pausedForMutation || !canLoad()) return@LaunchedEffect
+            discardRevokedSavedRows()
+            if (section == ConversationSection.Normal && pages.isEmpty() && !snapshot.savedReadComplete) {
+                // A Normal list first opened outside startup can still restore its local snapshot.
+                val cacheRevision = latestSavedRevision()
+                val saved = latestSavedReader(session, sensitiveRevision, cacheRevision)
+                currentCoroutineContext().ensureActive()
+                if (!canLoad()) return@LaunchedEffect
+                if (cacheRevision == latestSavedRevision()) {
+                    snapshot.savedReadComplete = true
+                    if (saved != null) {
+                        snapshot.cachedRevision = cacheRevision
+                        pages = saved.asSavedPages()
+                    }
+                }
+            }
+            checkingSavedRows = false
             val entryStamp = latestStamp.value
             var lastRefreshAttempt: ChatsRefreshStamp? = null
             if (!hasAppliedRefresh(entryStamp)) {
@@ -597,7 +645,10 @@ internal fun ChatListScreen(
                 // Avoid retrying the same failed revision within this mount unless the user requests it.
                 if (requested == null && (hasAppliedRefresh(currentStamp) || currentStamp == lastRefreshAttempt)) continue
 
-                val action = requested ?: ChatsLoad.Refresh
+                // Cached offsets are meaningful only within that snapshot. Rebuild from page one.
+                val action = if (requested == ChatsLoad.Append && snapshot.cachedRevision == null) {
+                    ChatsLoad.Append
+                } else ChatsLoad.Refresh
                 if (!canLoad()) return@LaunchedEffect
                 if ((action == ChatsLoad.Append) &&
                     (pages.lastOrNull()?.hasNext != true || failure?.retry == ChatsLoad.Refresh ||
@@ -610,6 +661,7 @@ internal fun ChatListScreen(
                 activeLoad = null
             }
         } finally {
+            checkingSavedRows = false
             activeLoad = null
             loadQueued = false
         }
@@ -623,9 +675,8 @@ internal fun ChatListScreen(
             // A short filtered list should wait for Search more rather than scan pages on its own.
             val approachedEnd = !searchOpen || (query.isNotBlank() &&
                 browsingState.isScrollInProgress && browsingState.canScrollBackward)
-            val loadingCachedPrefix = activeLoad == ChatsLoad.Refresh && snapshot.appliedRefresh == null &&
-                pages.firstOrNull()?.fromCache == true
-            if (!appendPaused && !loadQueued && activeLoad != ChatsLoad.Append && !loadingCachedPrefix && failure == null &&
+            val refreshingSavedRows = activeLoad == ChatsLoad.Refresh && snapshot.cachedRevision != null
+            if (!appendPaused && !loadQueued && activeLoad != ChatsLoad.Append && !refreshingSavedRows && failure == null &&
                 pages.lastOrNull()?.hasNext == true && approachedEnd &&
                 lastVisible >= 0 && lastVisible >= visible.totalItemsCount - 5
             ) pages.size else null
@@ -770,7 +821,7 @@ internal fun ChatListScreen(
     }
 
     val conversations = remember(pages) { pages.flatMap { it.conversations } }
-    val fromCache = staleSnapshot || pages.any { it.fromCache }
+    val fromCache = staleSnapshot || snapshot.cachedRevision != null
     LaunchedEffect(owner, fromCache, interactionBusy, conversations, selectedArchivedId) {
         if (fromCache || interactionBusy) {
             clearArchiveSelection()
@@ -782,7 +833,7 @@ internal fun ChatListScreen(
 
     fun actionableConversation(id: Int): ConversationSummary? {
         if (!ownsSection() || actionBusy || privacy?.busy == true ||
-            staleSnapshot || pages.any { it.fromCache }
+            staleSnapshot || snapshot.cachedRevision != null
         ) return null
         return pages.asSequence().flatMap { it.conversations.asSequence() }
             .firstOrNull { it.conversationId == id && section.accepts(it.isLocked, it.isArchived) }
@@ -905,18 +956,25 @@ internal fun ChatListScreen(
 
     val searching = searchOpen && query.isNotBlank()
     val filtered = when {
-        !ownsSection() -> emptyList()
+        !ownsSection() || !ownsSavedRows() -> emptyList()
         !searchOpen -> conversations
         searching -> conversations.filter { it.matchesContactQuery(query, contactAlias(it.otherUserId)) }
         else -> emptyList()
     }
     val dayWindow = rememberChatsDayWindow()
     val hasMore = pages.lastOrNull()?.hasNext == true
-    val visibleFailure = failure ?: if (appendPaused && hasMore) {
+    val ownsNormalDashboard = section == ConversationSection.Normal && ownsSection() && ownsSavedRows()
+    val populatedNormalDashboard = ownsNormalDashboard && conversations.isNotEmpty()
+    val loadFailure = failure ?: if (appendPaused && hasMore) {
         ChatsLoadError(stringResource(R.string.chats_paging_no_progress), ChatsLoad.Append)
     } else null
+    // Keep the refresh failure for automatic recovery and hide only its temporary notice.
+    val visibleFailure = loadFailure?.takeUnless {
+        populatedNormalDashboard && fromCache && it.temporary && it.retry == ChatsLoad.Refresh
+    }
     val connectionStatus = when {
-        section != ConversationSection.Normal || !ownsSection() || visibleFailure != null -> null
+        !ownsNormalDashboard || populatedNormalDashboard || visibleFailure != null -> null
+        snapshot.cachedRevision != null && activeLoad == ChatsLoad.Refresh -> null
         fromCache && connected -> R.string.chats_connection_syncing
         fromCache -> R.string.chats_connection_offline
         pages.isNotEmpty() && (signalRState == SessionSignalRConnectionState.Reconnecting ||
@@ -1119,14 +1177,14 @@ internal fun ChatListScreen(
                     }
 
                     connectionStatus?.let { item("connection") { ChatsNotice(stringResource(it)) } }
-                    if (pages.isEmpty() && activeLoad != null) {
+                    if (pages.isEmpty() && activeLoad != null && !checkingSavedRows) {
                         item("initial_loading") { ChatsLoading(stringResource(R.string.chats_loading)) }
                     } else if (searching && filtered.isEmpty() && activeLoad == null && !loadQueued &&
                         visibleFailure == null && !fromCache && hasAppliedRefresh(stamp) && ownsSection() &&
                         !(candidate?.valid() == true && canVerifySecret())
                     ) {
                         item("search_empty") { ChatsSearchEmpty(darkTheme, accent) }
-                    } else if (!searchOpen && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
+                    } else if (!searchOpen && ownsSavedRows() && pages.isNotEmpty() && filtered.isEmpty() && failure == null) {
                         item("empty") {
                             ChatsNotice(when {
                                 archivedSection -> stringResource(R.string.chats_archived_empty)
@@ -1174,7 +1232,7 @@ internal fun ChatListScreen(
                                             selectedArchivedId = conversation.conversationId
                                         }
                                     }
-                                } else if (ownsSection() && !actionBusy && privacy?.busy != true) {
+                                } else if (ownsSection() && ownsSavedRows() && !actionBusy && privacy?.busy != true) {
                                     pages.asSequence().flatMap { it.conversations.asSequence() }
                                         .firstOrNull {
                                             it.conversationId == conversation.conversationId &&
@@ -1219,7 +1277,7 @@ internal fun ChatListScreen(
                         }
                     } else if (activeLoad == ChatsLoad.Append && (!searchOpen || searching)) {
                         item("loading_more") { ChatsLoading(stringResource(R.string.chats_loading_more)) }
-                    } else if (searching && hasMore && activeLoad == null) {
+                    } else if (searching && hasMore && activeLoad == null && loadFailure == null) {
                         // A narrowed search can have no rows to scroll, so allow explicit continuation.
                         item("search_more") {
                             TextButton(
